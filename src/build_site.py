@@ -53,6 +53,11 @@ COMPARISON_GUIDES = [
             ("NVIDIA RTX 4090 24GB", "nvidia-rtx-4090-24gb"),
         ],
         "verdict": "For pure budget VRAM, the Tesla P40 24GB is hard to beat on $/GB as long as you add a blower shroud and 8-pin EPS adapter and stick to llama.cpp. For fast token generation, FlashAttention-2, and plug-and-play desktop use, the RTX 3090 24GB (936 GB/s) and RX 7900 XTX 24GB (960 GB/s) are the sweet spots.",
+        "faqs": [
+            ("Can a Tesla P40 run in a standard desktop PC?", "Yes, if your motherboard supports Above 4G Decoding in BIOS and you add a 3D-printed blower shroud plus a dual-8-pin PCIe to 8-pin EPS CPU power adapter."),
+            ("Why is the RTX 3090 faster than the Tesla P40 for Local LLMs?", "The RTX 3090 delivers 936 GB/s GDDR6X bandwidth and Ampere FP16 Tensor Cores, compared to 346 GB/s GDDR5 without FP16 Tensor Cores on the Pascal P40."),
+            ("Does the RX 7900 XTX 24GB work with llama.cpp on Linux?", "Yes, RDNA 3 (gfx1100) has first-class Linux ROCm and Vulkan support in llama.cpp and Ollama at 960 GB/s memory bandwidth."),
+        ],
     },
     {
         "slug": "tesla-p40-vs-tesla-v100",
@@ -67,6 +72,11 @@ COMPARISON_GUIDES = [
             ("NVIDIA Tesla V100 32GB SXM2", "nvidia-tesla-v100-32gb-sxm2"),
         ],
         "verdict": "The V100 has nearly 2.6x the memory bandwidth of the P40 (900 GB/s HBM2 vs 346 GB/s GDDR5) plus Volta Tensor Cores for FP16 prompt eval. Choose P40 if you need 24GB on a tight budget for Q4 32B models; choose V100 16GB/32GB PCIe for much faster generation or V100 SXM2 only if you run an HGX/SXM2-to-PCIe carrier.",
+        "faqs": [
+            ("What is the difference between V100 PCIe and V100 SXM2?", "V100 PCIe plugs into a standard PCIe x16 slot, while V100 SXM2 is a mezzanine module that requires an HGX server board or an aftermarket SXM2-to-PCIe adapter board."),
+            ("Do both Tesla P40 and Tesla V100 need an 8-pin EPS power cable?", "Yes, both datacenter PCIe cards use an 8-pin EPS (CPU) power header rather than a standard 8-pin PCIe GPU plug."),
+            ("Which fits larger models: P40 24GB or V100 16GB?", "The P40 24GB fits larger 24B-32B Q4 models in VRAM, while the V100 16GB generates tokens much faster on 8B-14B models at 900 GB/s HBM2."),
+        ],
     },
     {
         "slug": "rtx-3090-vs-rx-7900-xtx",
@@ -79,6 +89,11 @@ COMPARISON_GUIDES = [
             ("AMD Radeon RX 7900 XT 20GB", "amd-rx-7900-xt-20gb"),
         ],
         "verdict": "Both deliver ~950 GB/s memory bandwidth and 24GB VRAM. The RTX 3090 wins on zero-friction CUDA tooling (ExLlamaV2, vLLM, TensorRT, NVLink), while the RX 7900 XTX gives you newer silicon, standard 8-pin power, and strong Linux ROCm 6.x / Vulkan llama.cpp performance—often for less in AU/UK.",
+        "faqs": [
+            ("Which has higher memory bandwidth: RTX 3090 or RX 7900 XTX?", "The RX 7900 XTX edges ahead at 960 GB/s vs 936 GB/s on the RTX 3090, so raw GGUF token generation speeds are very close."),
+            ("Can you NVLink two RTX 3090 cards for 48GB VRAM?", "Yes, the RTX 3090 is the last consumer GeForce card with an NVLink bridge connector, whereas the RTX 4090 and 5090 removed NVLink."),
+            ("Can the RX 7900 XT 20GB still run 24B-32B models?", "Yes, 20GB VRAM comfortably holds 24B-27B Q4_K_M models at 800 GB/s bandwidth."),
+        ],
     },
     {
         "slug": "ecc-udimm-vs-rdimm",
@@ -91,6 +106,11 @@ COMPARISON_GUIDES = [
             ("DDR5 ECC RDIMM", "ddr5-ecc-rdimm-server-memory"),
         ],
         "verdict": "Registered RDIMMs are dramatically cheaper per GB because datacenter pulls flood eBay, but they will NOT boot in consumer Ryzen, Core, or entry Xeon-E servers (Dell T340/T140, HP MicroServer Gen10+). Always match your motherboard's memory controller before chasing cheap RDIMMs.",
+        "faqs": [
+            ("Can a Dell PowerEdge T340 use cheap DDR4 RDIMM?", "No. The Dell PowerEdge T340 and Xeon E-2100/2200 boards require Unbuffered DDR4 ECC UDIMM and will not POST with Registered RDIMM."),
+            ("Can you mix ECC UDIMM and Non-ECC RAM?", "Mixing Unbuffered ECC with Non-ECC desktop sticks disables ECC error correction or fails to POST depending on the motherboard."),
+            ("Why are DDR4 RDIMMs so much cheaper per GB?", "Hyperscale datacenter upgrades flood the used market with 64GB and 128GB DDR4 RDIMMs, while Unbuffered ECC UDIMMs were produced in much smaller volumes."),
+        ],
     },
     {
         "slug": "sas-vs-sata-used-enterprise-drives",
@@ -105,8 +125,25 @@ COMPARISON_GUIDES = [
             ('2.5" SATA Enterprise SSD', "2-5-sata-enterprise-ssd"),
         ],
         "verdict": "Used 3.5\" and 2.5\" SAS drives routinely undercut SATA by 20-40% per TB because consumer desktops lack a SAS controller. Adding a $25 LSI IT-mode SAS HBA unlocks cheap datacenter HDDs and high-endurance PLP SSDs—while U.2 NVMe gives multi-GB/s Proxmox/ZFS speed with a simple PCIe/M.2 adapter.",
+        "faqs": [
+            ("Can a 12Gb/s SAS drive plug into a standard motherboard SATA port?", "No. SAS controllers can read SATA drives, but standard motherboard SATA ports cannot communicate with SAS drives—you need a SAS HBA or SAS backplane."),
+            ("What does 520b / NetApp mean on used SAS SSDs?", "NetApp and EMC drives are often formatted with 520-byte sectors and must be reformatted to 512 bytes using sg_format on Linux before ZFS or Proxmox can use them."),
+            ("How do I connect a U.2 NVMe SSD to a desktop motherboard?", "Use a passive PCIe x4-to-U.2 (SFF-8639) riser card or an M.2-to-SFF-8643 adapter cable with SATA power."),
+        ],
     },
 ]
+
+
+def breadcrumb_schema(title: str, page_url: str) -> dict:
+    return {
+        "@context": "https://schema.org",
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+            {"@type": "ListItem", "position": 1, "name": "CheapVRAM", "item": f"{SITE_URL}/"},
+            {"@type": "ListItem", "position": 2, "name": "Hardware Guides", "item": f"{SITE_URL}/#guides"},
+            {"@type": "ListItem", "position": 3, "name": title, "item": page_url},
+        ],
+    }
 
 
 def og_tags(title: str, desc: str, url: str) -> str:
@@ -566,6 +603,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
   <link rel="alternate" type="application/rss+xml" title="CheapVRAM Under-Median Deals RSS" href="{SITE_URL}/feed.xml">
   {og_tags("CheapVRAM — $/GB VRAM, Server RAM & Enterprise Drive Tracker", "Live shipped eBay $/GB VRAM, memory bandwidth (GB/s), ECC RAM & SAS/NVMe storage across US, AU & UK.", f"{SITE_URL}/")}
   <style>{SHARED_CSS}</style>
+  <script type="application/ld+json">{json.dumps({"@context": "https://schema.org", "@type": "WebSite", "name": "CheapVRAM", "url": f"{SITE_URL}/", "potentialAction": {"@type": "SearchAction", "target": f"{SITE_URL}/?q={{search_term_string}}", "query-input": "required name=search_term_string"}})}</script>
 </head>
 <body>
   <div class="wrap">
@@ -626,6 +664,10 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
         </div>
       </div>
     </div>
+
+    <noscript>
+      <div class="disclosure-bar" style="margin-top:12px;">JavaScript is required for interactive table filtering — browse the static HTML <a href="#guides">hardware price guides</a> below.</div>
+    </noscript>
 
     <div class="table-wrap">
       <table>
@@ -1111,7 +1153,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
 """
 
 
-def build_guide_page(slug: str, group: list[dict], built_ts: str) -> str:
+def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links: list[tuple[str, str, str]]) -> str:
     clean = [x for x in group if not x.get("is_trap")] or group
     title_model = clean[0]["model"]
     tab = clean[0]["tab"]
@@ -1193,6 +1235,16 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str) -> str:
     if bw:
         og_title += f" · {bw} GB/s"
 
+    page_url = f"{SITE_URL}/guides/{slug}/"
+    bc_schema = breadcrumb_schema(title_model, page_url)
+    related_html = ""
+    if related_links:
+        cards = "\n".join(
+            f'<a class="guide-card" href="/guides/{html.escape(r_slug)}/"><h3>{html.escape(r_title)}</h3><p>{html.escape(r_sub)}</p></a>'
+            for r_slug, r_title, r_sub in related_links[:4]
+        )
+        related_html = f'<section style="margin-top:24px;"><h3 style="margin:0 0 8px;font-size:15px;">Related Guides &amp; Comparisons</h3><div class="guides-grid" style="margin-top:0;">{cards}</div></section>'
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1200,10 +1252,11 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title_model)} Used Price Tracker, Bandwidth &amp; Homelab Guide — CheapVRAM</title>
   <meta name="description" content="{html.escape(meta_desc)}">
-  <link rel="canonical" href="{SITE_URL}/guides/{html.escape(slug)}/">
-  {og_tags(og_title, meta_desc, f"{SITE_URL}/guides/{slug}/")}
+  <link rel="canonical" href="{html.escape(page_url)}">
+  {og_tags(og_title, meta_desc, page_url)}
   <style>{SHARED_CSS}</style>
   <script type="application/ld+json">{json.dumps(schema)}</script>
+  <script type="application/ld+json">{json.dumps(bc_schema)}</script>
 </head>
 <body>
   <div class="wrap">
@@ -1223,6 +1276,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str) -> str:
       {specs_html}
     </div>
     {"".join(region_sections)}
+    {related_html}
     <footer>
       <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
     </footer>
@@ -1262,6 +1316,31 @@ def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: 
     verdict = comp["verdict"]
     meta_desc = verdict[:155].rsplit(" ", 1)[0] + "..." if len(verdict) > 158 else verdict
     page_url = f"{SITE_URL}/guides/{comp['slug']}/"
+    bc_schema = breadcrumb_schema(comp["title"], page_url)
+    faqs = comp.get("faqs", [])
+    faq_schema = {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+            {"@type": "Question", "name": q, "acceptedAnswer": {"@type": "Answer", "text": a}}
+            for q, a in faqs
+        ],
+    }
+    faq_html = ""
+    if faqs:
+        faq_items = "\n".join(
+            f'<div style="margin-top:10px;"><strong>{html.escape(q)}</strong><p style="margin:3px 0 0;color:var(--muted);">{html.escape(a)}</p></div>'
+            for q, a in faqs
+        )
+        faq_html = f'<div class="spec-card"><h3 style="margin:0 0 4px;font-size:15px;">Frequently Asked Questions</h3>{faq_items}</div>'
+
+    other_comps = [c for c in COMPARISON_GUIDES if c["slug"] != comp["slug"]][:4]
+    rel_cards = "\n".join(
+        f'<a class="guide-card" href="/guides/{html.escape(c["slug"])}/"><h3>{html.escape(c["title"])}</h3><p>Side-by-side live benchmark →</p></a>'
+        for c in other_comps
+    )
+    rel_html = f'<section style="margin-top:24px;"><h3 style="margin:0 0 8px;font-size:15px;">Related Hardware Comparisons</h3><div class="guides-grid" style="margin-top:0;">{rel_cards}</div></section>'
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1272,6 +1351,8 @@ def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: 
   <link rel="canonical" href="{html.escape(page_url)}">
   {og_tags(comp["title"], meta_desc, page_url)}
   <style>{SHARED_CSS}</style>
+  <script type="application/ld+json">{json.dumps(bc_schema)}</script>
+  <script type="application/ld+json">{json.dumps(faq_schema)}</script>
 </head>
 <body>
   <div class="wrap">
@@ -1295,6 +1376,8 @@ def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: 
         <tbody>{"".join(rows_html)}</tbody>
       </table>
     </div>
+    {faq_html}
+    {rel_html}
     <footer>
       <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
     </footer>
@@ -1353,6 +1436,25 @@ def build_static_info_pages() -> None:
 </html>
 """, encoding="utf-8")
 
+    (DIST / "404.html").write_text(f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Page Not Found — CheapVRAM</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  <div class="wrap prose">
+    <h1><a href="/" style="color:var(--text);text-decoration:none;">Cheap<span style="color:var(--accent);">VRAM</span></a> — 404</h1>
+    <p>That hardware guide or route does not exist.</p>
+    <p><a class="buy-btn" href="/">← Back to Live Price Tracker</a> &nbsp; <a href="/guides/best-cheap-24gb-gpu/">Best Cheap 24GB GPU Guide →</a></p>
+  </div>
+</body>
+</html>
+""", encoding="utf-8")
+
 
 def main() -> None:
     src_file = DATA_FILE if DATA_FILE.exists() else SEED_FILE
@@ -1375,12 +1477,26 @@ def main() -> None:
         guides_meta.append({
             "slug": slug,
             "title": grp[0]["model"],
+            "tab": grp[0]["tab"],
             "count": len(grp),
             "best_unit": f"{best['currency_symbol']}{best['unit_shipped']:.2f}/{best['unit_label']}",
         })
+
+    for slug, grp in sorted(by_slug.items()):
+        tab = grp[0]["tab"]
+        rel: list[tuple[str, str, str]] = []
+        for comp in COMPARISON_GUIDES:
+            if any(m_slug == slug for _, m_slug in comp["models"]):
+                rel.append((comp["slug"], comp["title"], "Comparison benchmark →"))
+                break
+        for gm in guides_meta:
+            if len(rel) >= 4:
+                break
+            if gm["slug"] != slug and gm["tab"] == tab:
+                rel.append((gm["slug"], gm["title"], f"{gm['count']} listings · From {gm['best_unit']}"))
         gdir = DIST / "guides" / slug
         gdir.mkdir(parents=True, exist_ok=True)
-        (gdir / "index.html").write_text(build_guide_page(slug, grp, built_ts), encoding="utf-8")
+        (gdir / "index.html").write_text(build_guide_page(slug, grp, built_ts, rel), encoding="utf-8")
 
     (DIST / "index.html").write_text(build_index_html(items, guides_meta, built_ts), encoding="utf-8")
     for comp in COMPARISON_GUIDES:
@@ -1392,6 +1508,9 @@ def main() -> None:
     og_src = ROOT / "assets" / "og-card.png"
     if og_src.exists():
         shutil.copy2(og_src, DIST / "og-card.png")
+    indexnow_key = os.environ.get("INDEXNOW_KEY", "").strip()
+    if indexnow_key:
+        (DIST / f"{indexnow_key}.txt").write_text(indexnow_key, encoding="utf-8")
     build_static_info_pages()
 
     # RSS Feed
@@ -1416,11 +1535,12 @@ def main() -> None:
 """, encoding="utf-8")
 
     # Sitemap & robots.txt
+    today_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     guide_slugs = sorted(set(by_slug.keys()) | {c["slug"] for c in COMPARISON_GUIDES})
     urls = [f"{SITE_URL}/", f"{SITE_URL}/about/", f"{SITE_URL}/privacy/"] + [
         f"{SITE_URL}/guides/{slug}/" for slug in guide_slugs
     ]
-    sitemap_entries = "\n".join(f"  <url><loc>{u}</loc></url>" for u in urls)
+    sitemap_entries = "\n".join(f"  <url><loc>{u}</loc><lastmod>{today_utc}</lastmod></url>" for u in urls)
     (DIST / "sitemap.xml").write_text(
         f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{sitemap_entries}\n</urlset>\n',
         encoding="utf-8",

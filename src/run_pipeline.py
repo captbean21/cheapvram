@@ -14,6 +14,7 @@ import re
 import sqlite3
 import statistics
 import sys
+import urllib.request
 from pathlib import Path
 
 from build_site import main as build_site_main
@@ -309,6 +310,50 @@ def record_daily_snapshot() -> int:
     return saved
 
 
+def ping_indexnow_daily() -> None:
+    """Ping IndexNow (Bing/DuckDuckGo/Ecosia) at most once per 24h, non-fatal."""
+    key = os.environ.get("INDEXNOW_KEY", "").strip()
+    if not key:
+        return
+    stamp = ROOT / "data" / ".last_indexnow"
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    if stamp.exists():
+        try:
+            last_ts = dt.datetime.fromisoformat(stamp.read_text(encoding="utf-8").strip())
+            if (now_dt - last_ts) < dt.timedelta(hours=24):
+                return
+        except Exception:
+            pass
+
+    sm_path = ROOT / "dist" / "sitemap.xml"
+    if not sm_path.exists():
+        return
+    urls = re.findall(r"<loc>(.*?)</loc>", sm_path.read_text(encoding="utf-8"))
+    if not urls:
+        return
+    payload = json.dumps({
+        "host": "cheapvram.pages.dev",
+        "key": key,
+        "keyLocation": f"https://cheapvram.pages.dev/{key}.txt",
+        "urlList": urls,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.indexnow.org/indexnow",
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            if r.status in (200, 202):
+                stamp.write_text(now_dt.isoformat(), encoding="utf-8")
+                print(f"IndexNow ping OK ({len(urls)} URLs, HTTP {r.status})")
+            else:
+                print(f"[WARN] IndexNow unexpected HTTP {r.status}")
+    except Exception as e:
+        print(f"[WARN] IndexNow ping failed (non-fatal): {e}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-check", action="store_true", help="Verify config and exit cleanly without API calls")
@@ -358,6 +403,7 @@ def main() -> None:
 
     build_site_main()
     deploy_main()
+    ping_indexnow_daily()
 
 
 if __name__ == "__main__":
