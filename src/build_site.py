@@ -1,0 +1,1433 @@
+#!/usr/bin/env python3
+"""
+CheapVRAM Static Site Generator (v1.1)
+Generates zero-dependency, diskprices-style HTML tables + hardware-spec SEO guide pages,
+deep-linkable URL query state, RSS feed, and sitemap for Cloudflare Pages deployment.
+"""
+import datetime as dt
+import html
+import json
+import os
+import shutil
+import urllib.parse
+from pathlib import Path
+
+from config_targets import SLUG_SPECS
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_FILE = ROOT / "data" / "listings.json"
+SEED_FILE = ROOT / "data" / "seed_listings.json"
+DIST = ROOT / "dist"
+SITE_URL = os.environ.get("SITE_URL", "https://cheapvram.pages.dev").rstrip("/")
+EPN_CAMPID = os.environ.get("EPN_CAMPID", "").strip()
+
+EBAY_DOMAINS = {
+    "US": ("https://www.ebay.com/sch/i.html", "5338-US", "$"),
+    "AU": ("https://www.ebay.com.au/sch/i.html", "5338-AU", "A$"),
+    "UK": ("https://www.ebay.co.uk/sch/i.html", "5338-UK", "£"),
+}
+
+REGION_LABELS = {
+    "US": "🇺🇸 United States (ebay.com · USD)",
+    "AU": "🇦🇺 Australia (ebay.com.au · AUD)",
+    "UK": "🇬🇧 United Kingdom (ebay.co.uk · GBP)",
+}
+
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#0d1117"/>
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="none" stroke="#30363d" stroke-width="2"/>
+  <text x="32" y="42" text-anchor="middle" font-family="ui-monospace,Menlo,Consolas,monospace" font-size="28" font-weight="800" fill="#3fb950">CV</text>
+</svg>
+"""
+
+COMPARISON_GUIDES = [
+    {
+        "slug": "best-cheap-24gb-gpu",
+        "title": "Best Cheap 24GB GPU for Local LLMs (2026)",
+        "tab": "gpus",
+        "deep_url": "/?tab=gpus&min=24",
+        "models": [
+            ("NVIDIA Tesla P40 24GB", "nvidia-tesla-p40-24gb"),
+            ("NVIDIA RTX 3090 24GB", "nvidia-rtx-3090-24gb"),
+            ("AMD Radeon RX 7900 XTX 24GB", "amd-rx-7900-xtx-24gb"),
+            ("NVIDIA RTX 4090 24GB", "nvidia-rtx-4090-24gb"),
+        ],
+        "verdict": "For pure budget VRAM, the Tesla P40 24GB is hard to beat on $/GB as long as you add a blower shroud and 8-pin EPS adapter and stick to llama.cpp. For fast token generation, FlashAttention-2, and plug-and-play desktop use, the RTX 3090 24GB (936 GB/s) and RX 7900 XTX 24GB (960 GB/s) are the sweet spots.",
+    },
+    {
+        "slug": "tesla-p40-vs-tesla-v100",
+        "title": "Tesla P40 24GB vs Tesla V100 16GB / 32GB",
+        "tab": "gpus",
+        "deep_url": "/?tab=gpus&sub=server",
+        "models": [
+            ("NVIDIA Tesla P40 24GB", "nvidia-tesla-p40-24gb"),
+            ("NVIDIA Tesla V100 16GB PCIe", "nvidia-tesla-v100-16gb"),
+            ("NVIDIA Tesla V100 32GB PCIe", "nvidia-tesla-v100-32gb"),
+            ("NVIDIA Tesla V100 16GB SXM2", "nvidia-tesla-v100-16gb-sxm2"),
+            ("NVIDIA Tesla V100 32GB SXM2", "nvidia-tesla-v100-32gb-sxm2"),
+        ],
+        "verdict": "The V100 has nearly 2.6x the memory bandwidth of the P40 (900 GB/s HBM2 vs 346 GB/s GDDR5) plus Volta Tensor Cores for FP16 prompt eval. Choose P40 if you need 24GB on a tight budget for Q4 32B models; choose V100 16GB/32GB PCIe for much faster generation or V100 SXM2 only if you run an HGX/SXM2-to-PCIe carrier.",
+    },
+    {
+        "slug": "rtx-3090-vs-rx-7900-xtx",
+        "title": "RTX 3090 24GB vs Radeon RX 7900 XTX 24GB",
+        "tab": "gpus",
+        "deep_url": "/?tab=gpus&min=20",
+        "models": [
+            ("NVIDIA RTX 3090 24GB", "nvidia-rtx-3090-24gb"),
+            ("AMD Radeon RX 7900 XTX 24GB", "amd-rx-7900-xtx-24gb"),
+            ("AMD Radeon RX 7900 XT 20GB", "amd-rx-7900-xt-20gb"),
+        ],
+        "verdict": "Both deliver ~950 GB/s memory bandwidth and 24GB VRAM. The RTX 3090 wins on zero-friction CUDA tooling (ExLlamaV2, vLLM, TensorRT, NVLink), while the RX 7900 XTX gives you newer silicon, standard 8-pin power, and strong Linux ROCm 6.x / Vulkan llama.cpp performance—often for less in AU/UK.",
+    },
+    {
+        "slug": "ecc-udimm-vs-rdimm",
+        "title": "DDR4 ECC UDIMM vs Registered RDIMM for Homelabs",
+        "tab": "ram",
+        "deep_url": "/?tab=ram",
+        "models": [
+            ("DDR4 ECC UDIMM", "ddr4-ecc-udimm-server-memory"),
+            ("DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory"),
+            ("DDR5 ECC RDIMM", "ddr5-ecc-rdimm-server-memory"),
+        ],
+        "verdict": "Registered RDIMMs are dramatically cheaper per GB because datacenter pulls flood eBay, but they will NOT boot in consumer Ryzen, Core, or entry Xeon-E servers (Dell T340/T140, HP MicroServer Gen10+). Always match your motherboard's memory controller before chasing cheap RDIMMs.",
+    },
+    {
+        "slug": "sas-vs-sata-used-enterprise-drives",
+        "title": "Used Enterprise SAS vs SATA vs U.2 NVMe Drives",
+        "tab": "storage",
+        "deep_url": "/?tab=storage",
+        "models": [
+            ('3.5" SAS Enterprise HDD', "3-5-sas-enterprise-hdd"),
+            ('3.5" SATA Enterprise HDD', "3-5-sata-enterprise-hdd"),
+            ('2.5" SAS 12Gb/s SSD', "2-5-sas-enterprise-drives"),
+            ("U.2 Enterprise NVMe SSD", "u2-enterprise-nvme-ssd"),
+            ('2.5" SATA Enterprise SSD', "2-5-sata-enterprise-ssd"),
+        ],
+        "verdict": "Used 3.5\" and 2.5\" SAS drives routinely undercut SATA by 20-40% per TB because consumer desktops lack a SAS controller. Adding a $25 LSI IT-mode SAS HBA unlocks cheap datacenter HDDs and high-endurance PLP SSDs—while U.2 NVMe gives multi-GB/s Proxmox/ZFS speed with a simple PCIe/M.2 adapter.",
+    },
+]
+
+
+def og_tags(title: str, desc: str, url: str) -> str:
+    img = f"{SITE_URL}/og-card.png"
+    return "\n".join([
+        '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+        f'<meta property="og:type" content="website">',
+        f'<meta property="og:site_name" content="CheapVRAM">',
+        f'<meta property="og:title" content="{html.escape(title)}">',
+        f'<meta property="og:description" content="{html.escape(desc)}">',
+        f'<meta property="og:url" content="{html.escape(url)}">',
+        f'<meta property="og:image" content="{html.escape(img)}">',
+        '<meta property="og:image:width" content="1200">',
+        '<meta property="og:image:height" content="630">',
+        '<meta name="twitter:card" content="summary_large_image">',
+        f'<meta name="twitter:title" content="{html.escape(title)}">',
+        f'<meta name="twitter:description" content="{html.escape(desc)}">',
+        f'<meta name="twitter:image" content="{html.escape(img)}">',
+    ])
+
+SHARED_CSS = """
+:root {
+  --bg: #f4f5f7;
+  --panel: #ffffff;
+  --panel-alt: #eef1f5;
+  --border: #d0d7de;
+  --text: #111827;
+  --muted: #4b5563;
+  --accent: #15803d;
+  --accent-dim: #dcfce7;
+  --link: #0969da;
+  --warn: #b45309;
+  --warn-dim: #fef3c7;
+  --danger: #b91c1c;
+  --danger-dim: #fee2e2;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+[data-theme="dark"] {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --panel-alt: #1c222b;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #3fb950;
+  --accent-dim: rgba(63, 185, 80, 0.14);
+  --link: #58a6ff;
+  --warn: #d29922;
+  --warn-dim: rgba(210, 153, 34, 0.15);
+  --danger: #f85149;
+  --danger-dim: rgba(248, 81, 73, 0.15);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+}
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 1360px; margin: 0 auto; padding: 14px 16px 40px; }
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.brand h1 {
+  margin: 0;
+  font-size: 20px;
+  font-family: var(--mono);
+  letter-spacing: -0.5px;
+  color: var(--text);
+}
+.brand h1 span { color: var(--accent); }
+.brand .tagline { color: var(--muted); font-size: 13px; }
+.top-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.region-group {
+  display: inline-flex;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.region-btn {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border-right: 1px solid var(--border);
+}
+.region-btn:last-child { border-right: 0; }
+.region-btn.active { background: var(--accent-dim); color: var(--accent); }
+.nav-links { display: flex; gap: 12px; font-size: 13px; margin-left: 6px; }
+.disclosure-bar {
+  margin-top: 10px;
+  padding: 7px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.tab-btn {
+  background: var(--panel-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  padding: 9px 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab-btn.active {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--border);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.tab-btn .metric-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--accent);
+  margin-left: 5px;
+}
+.filter-panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 6px 6px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.filter-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 72px;
+}
+.pill {
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.pill:hover { color: var(--text); border-color: var(--muted); }
+.pill.active {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+select.pill {
+  color: var(--text);
+  max-width: 220px;
+}
+.search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.search-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-size: 13px;
+  width: 260px;
+  max-width: 100%;
+}
+.toggles { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 12.5px; color: var(--muted); align-items: center; }
+.toggles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.table-wrap {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  background: var(--panel);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th {
+  background: var(--panel-alt);
+  color: var(--muted);
+  text-align: left;
+  padding: 9px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+th:hover { color: var(--text); }
+td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+tr:last-child td { border-bottom: 0; }
+tr:hover td { background: rgba(15, 23, 42, 0.03); }
+[data-theme="dark"] tr:hover td { background: rgba(255, 255, 255, 0.025); }
+tr.trap-row td { background: var(--danger-dim); opacity: 0.82; }
+.mono { font-family: var(--mono); white-space: nowrap; }
+.unit-price { font-family: var(--mono); font-weight: 700; color: var(--accent); font-size: 13.5px; }
+.deal-good {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.badge {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  margin: 2px 4px 0 0;
+}
+.badge.warn {
+  border-color: rgba(180, 83, 9, 0.45);
+  background: var(--warn-dim);
+  color: var(--warn);
+}
+.badge.good {
+  border-color: rgba(63, 185, 80, 0.45);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.badge.trap {
+  border-color: var(--danger);
+  background: var(--danger-dim);
+  color: var(--danger);
+  font-weight: 700;
+}
+.ai-note {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 4px;
+}
+.buy-btn {
+  display: inline-block;
+  padding: 5px 10px;
+  background: var(--accent-dim);
+  color: var(--accent);
+  border: 1px solid rgba(63, 185, 80, 0.45);
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.buy-btn:hover { background: var(--accent); color: #ffffff; text-decoration: none; }
+.theme-btn {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.theme-btn:hover { border-color: var(--accent); }
+.spec-card {
+  margin: 14px 0 18px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+.spec-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px 14px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+.spec-kv { font-size: 12.5px; }
+.spec-kv span { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.3px; }
+.spec-kv strong { font-family: var(--mono); font-size: 12.5px; }
+.guides-grid {
+  margin-top: 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+}
+.guide-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 11px 13px;
+}
+.guide-card h3 { margin: 0 0 4px; font-size: 13.5px; }
+.guide-card p { margin: 0; color: var(--muted); font-size: 12px; }
+footer {
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.prose { max-width: 820px; line-height: 1.65; }
+.prose h2 { margin-top: 24px; font-size: 18px; }
+@media (max-width: 720px) {
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; border-bottom: 0; overflow-x: visible; }
+  .tab-btn { border-bottom: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; text-align: left; white-space: normal; }
+  .tab-btn .metric-pill { display: block; margin-left: 0; margin-top: 2px; }
+  .filter-panel { border-top: 1px solid var(--border); border-radius: 6px; margin-top: 6px; }
+  select.pill { max-width: 100%; flex: 1 1 auto; }
+  .table-wrap { border: 0; background: transparent; overflow-x: visible; }
+  table, tbody { display: block; width: 100%; }
+  thead { display: none; }
+  tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  td { border: 0; padding: 0; }
+  td:nth-child(1) { order: 1; font-size: 15px; }
+  td:nth-child(2) { order: 2; }
+  td:nth-child(3) { order: 3; }
+  td:nth-child(4) { order: 4; color: var(--muted); font-size: 12px; }
+  td:nth-child(5) { order: 5; color: var(--muted); font-size: 12px; margin-left: auto; }
+  td:nth-child(6) { order: 6; flex-basis: 100%; margin-top: 2px; }
+  td:nth-child(7) { order: 7; flex-basis: 100%; margin-top: 4px; }
+  td:nth-child(7) .buy-btn { display: block; text-align: center; padding: 7px 10px; }
+}
+"""
+
+
+def make_ebay_url(item: dict) -> str:
+    if item.get("affiliate_url"):
+        return item["affiliate_url"]
+    region = item.get("region", "US")
+    base, _, _ = EBAY_DOMAINS.get(region, EBAY_DOMAINS["US"])
+    params = {
+        "_nkw": item.get("query") or item["model"],
+        "LH_BIN": "1",
+        "_sop": "15",
+    }
+    if EPN_CAMPID:
+        params["mkcid"] = "1"
+        params["mkrid"] = {"US": "711-53200-19255-0", "AU": "705-53470-19255-0", "UK": "710-53481-19255-0"}.get(region, "711-53200-19255-0")
+        params["campid"] = EPN_CAMPID
+        params["toolid"] = "10001"
+    return f"{base}?{urllib.parse.urlencode(params)}"
+
+
+def enrich_items(raw_items: list[dict]) -> list[dict]:
+    enriched = []
+    for it in raw_items:
+        item = dict(it)
+        slug = item.get("slug", "")
+        spec_info = SLUG_SPECS.get(slug, {})
+        _, _, sym = EBAY_DOMAINS.get(item.get("region", "US"), EBAY_DOMAINS["US"])
+        item["currency_symbol"] = sym
+        item["url"] = make_ebay_url(item)
+        total = float(item["price"]) + float(item.get("shipping", 0.0))
+        amt = max(float(item.get("unit_amount", 1)), 0.01)
+        item["shipped_total"] = round(total, 2)
+        item["unit_shipped"] = round(total / amt, 2)
+        item["unit_base"] = round(float(item["price"]) / amt, 2)
+        med = float(item.get("median_30d", 0) or 0)
+        item["pct_below_median"] = round(((med - total) / med) * 100, 1) if med > 0 else 0.0
+        item["bandwidth_gbs"] = int(item.get("bandwidth_gbs") or spec_info.get("bandwidth_gbs", 0) or 0)
+        item["stick_gb"] = float(item.get("stick_gb") or 0)
+        if not item.get("ai_note") or str(item.get("ai_note", "")).startswith("Deterministic spec check"):
+            item["ai_note"] = spec_info.get("short_note", "")
+        enriched.append(item)
+    return enriched
+
+
+def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> str:
+    items_json = json.dumps(items, separators=(",", ":"))
+    comp_cards = "\n".join(
+        f'<a class="guide-card" href="/guides/{html.escape(c["slug"])}/">'
+        f'<h3>{html.escape(c["title"])}</h3>'
+        f'<p>Side-by-side US/AU/UK live benchmark →</p>'
+        f"</a>"
+        for c in COMPARISON_GUIDES
+    )
+    guide_cards = "\n".join(
+        f'<a class="guide-card" href="/guides/{html.escape(g["slug"])}/">'
+        f'<h3>{html.escape(g["title"])}</h3>'
+        f'<p>{g["count"]} tracked listings · From {html.escape(g["best_unit"])}</p>'
+        f"</a>"
+        for g in guides
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google-site-verification" content="eNt9MkPOKIvEkC3lQcmchNgR3ia6TU1jCwWGiT8JZHs" />
+  <title>CheapVRAM — $/GB VRAM, Server RAM, SAS/NVMe Storage &amp; Homelab Price Tracker</title>
+  <meta name="description" content="Live $/GB VRAM &amp; memory-bandwidth GPU tracker, DDR4/DDR5 ECC server memory, 2.5&quot; &amp; 3.5&quot; SAS/NVMe enterprise drives, and 1L Mini-PC homelab deals across US, AU &amp; UK — spec-checked to filter out 'for parts' traps.">
+  <link rel="canonical" href="{SITE_URL}/">
+  <link rel="alternate" type="application/rss+xml" title="CheapVRAM Under-Median Deals RSS" href="{SITE_URL}/feed.xml">
+  {og_tags("CheapVRAM — $/GB VRAM, Server RAM & Enterprise Drive Tracker", "Live shipped eBay $/GB VRAM, memory bandwidth (GB/s), ECC RAM & SAS/NVMe storage across US, AU & UK.", f"{SITE_URL}/")}
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1><a href="/" style="color:inherit;text-decoration:none;">Cheap<span>VRAM</span></a></h1>
+        <span class="tagline">Spec-checked $/GB &amp; $/TB eBay hardware tracker for Local LLMs &amp; Homelabs</span>
+      </div>
+      <div class="top-controls">
+        <div class="region-group" role="group" aria-label="Marketplace Region">
+          <button class="region-btn active" data-region="ALL">🌍 All</button>
+          <button class="region-btn" data-region="US">🇺🇸 US</button>
+          <button class="region-btn" data-region="AU">🇦🇺 AU</button>
+          <button class="region-btn" data-region="UK">🇬🇧 UK</button>
+        </div>
+        <button id="theme-toggle" class="theme-btn" title="Switch Day / Dark mode">🌙 Dark</button>
+        <nav class="nav-links">
+          <a href="#guides">Price Guides</a>
+          <a href="/about/">How It Works</a>
+          <a href="/feed.xml">RSS</a>
+        </nav>
+      </div>
+    </header>
+
+    <div class="disclosure-bar">
+      <span><strong>Affiliate Disclosure:</strong> As an eBay Partner, CheapVRAM may earn a commission from qualifying purchases at no extra cost to you.</span>
+      <span class="mono">Updated: {html.escape(built_ts)}</span>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="gpus">GPUs <span class="metric-pill">$/GB VRAM</span></button>
+      <button class="tab-btn" data-tab="ram">RAM &amp; Server Memory <span class="metric-pill">$/GB</span></button>
+      <button class="tab-btn" data-tab="storage">Enterprise Storage <span class="metric-pill">$/TB</span></button>
+      <button class="tab-btn" data-tab="nodes">Systems &amp; Servers <span class="metric-pill">$/Node</span></button>
+    </div>
+
+    <div class="filter-panel">
+      <div id="dynamic-filters"></div>
+      <div class="search-row">
+        <input id="search-box" class="search-input" type="search" placeholder="Search chip, capacity, SAS/ECC, model (e.g. V100, ECC UDIMM, M720q)...">
+        <div class="toggles">
+          <select id="model-select" class="pill" aria-label="Filter by specific model">
+            <option value="all">Model: All</option>
+          </select>
+          <select id="max-price-select" class="pill" aria-label="Maximum total budget">
+            <option value="0">Max Price: Any</option>
+          </select>
+          <select id="sort-select" class="pill" aria-label="Sort listings">
+            <option value="unit:1">Sort: $/Unit (Low→High)</option>
+            <option value="price:1">Sort: Total Price (Low→High)</option>
+            <option value="pct:1">Sort: Best Deal (vs Median)</option>
+            <option value="amount:0">Sort: Largest Spec</option>
+          </select>
+          <label><input type="checkbox" id="inc-ship" checked> Incl. ship</label>
+          <label><input type="checkbox" id="hide-traps" checked> Hide traps <span id="trap-count" class="badge trap"></span></label>
+          <span id="row-count" class="mono"></span>
+          <button id="copy-link-btn" type="button" class="pill" title="Copy direct shareable URL for this exact filtered view">🔗 Copy Link</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-sort="unit">$/Unit ▲</th>
+            <th data-sort="price">Total</th>
+            <th data-sort="pct">vs 30d Median</th>
+            <th data-sort="amount">Spec</th>
+            <th>Region</th>
+            <th>Hardware &amp; Spec Notes</th>
+            <th>Link</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <section id="guides">
+      <h2 style="margin:28px 0 6px;font-size:16px;">Featured Hardware Comparisons</h2>
+      <div class="guides-grid" style="margin-top:8px;margin-bottom:22px;">
+        {comp_cards}
+      </div>
+      <h2 style="margin:20px 0 6px;font-size:16px;">Hardware Spec Cards &amp; 30-Day Fair-Price Guides</h2>
+      <p style="margin:0;color:var(--muted);font-size:13px;">Reference pages with memory bandwidth (GB/s), power cable caveats, RDIMM vs ECC UDIMM rules, and SAS/U.2 controller notes.</p>
+      <div class="guides-grid">
+        {guide_cards}
+      </div>
+    </section>
+
+    <footer>
+      <div>CheapVRAM · Fast static HTML hardware index · Zero popups, zero tracking bloat.</div>
+      <div>
+        <a href="/about/">Methodology &amp; Compatibility Notes</a> ·
+        <a href="/privacy/">Privacy &amp; Affiliate Disclosure</a> ·
+        <a href="/sitemap.xml">Sitemap</a>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+  const ITEMS = {items_json};
+
+  const TAB_CONFIG = {{
+    gpus: {{
+      unitHeader: "$/GB VRAM",
+      rows: [
+        {{ key: "minAmount", label: "VRAM:", options: [["0","All"],["8","8GB+"],["12","12GB+"],["16","16GB+"],["24","24GB+"],["32","32GB+"]] }},
+        {{ key: "subcat", label: "Form:", options: [["all","All"],["slot75w","Slot-Powered ≤75W"],["server","Server / Blower"],["consumer","Consumer"]] }},
+        {{ key: "vendor", label: "Vendor:", options: [["all","All"],["nvidia","NVIDIA"],["amd","AMD"],["intel","Intel"]] }},
+        {{ key: "bus", label: "Bus:", options: [["pcie","PCIe"],["sxm","SXM2 (Mezzanine)"],["all","All"]] }}
+      ]
+    }},
+    ram: {{
+      unitHeader: "$/GB RAM",
+      rows: [
+        {{ key: "minAmount", label: "Total Kit:", options: [["0","All"],["8","8GB+"],["16","16GB+"],["32","32GB+"],["64","64GB+"],["128","128GB+"],["256","256GB+"]] }},
+        {{ key: "stickMin", label: "Per Stick:", options: [["0","All"],["16","16GB/stick+"],["32","32GB/stick+"],["64","64GB/stick+"]] }},
+        {{ key: "subcat", label: "Memory Type:", options: [["all","All"],["ddr4_rdimm","DDR4 RDIMM / LRDIMM"],["ddr4_ecc_udimm","DDR4 ECC UDIMM"],["ddr5_rdimm","DDR5 RDIMM"],["desktop_udimm","Desktop UDIMM"],["sodimm","Laptop / Mini-PC SODIMM"]] }}
+      ]
+    }},
+    storage: {{
+      unitHeader: "$/TB",
+      rows: [
+        {{ key: "subcat", label: "Section:", options: [["all","All"],["sas_25_ssd","2.5\\" SAS SSD"],["sas_25_hdd","2.5\\" SAS HDD"],["sas_35","3.5\\" SAS"],["u2_nvme","U.2 / U.3 NVMe"],["m2_nvme","M.2 NVMe"],["sata_25","2.5\\" SATA SSD"],["sata_35","3.5\\" SATA HDD"]] }},
+        {{ key: "minAmount", label: "Capacity:", options: [["0","All"],["0.8","800GB+"],["1.8","1.8TB+"],["3.8","3.8TB+"],["8","8TB+"],["12","12TB+"]] }}
+      ]
+    }},
+    nodes: {{
+      unitHeader: "$/Node",
+      rows: [
+        {{ key: "subcat", label: "Chassis:", options: [["all","All"],["minipc","1L TinyMiniMicro"],["workstation","MoE Workstations"],["rack","Rack Servers (6/8-Ch)"],["unified","Unified Memory AI"]] }},
+        {{ key: "extra", label: "RAM:", options: [["all","All"],["16","16GB+"],["32","32GB+"],["64","64GB+"],["128","128GB+"]] }}
+      ]
+    }}
+  }};
+
+  function detectDefaultRegion() {{
+    const saved = localStorage.getItem("cv_region");
+    if (saved) return saved;
+    const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || "").toLowerCase();
+    if (tz.startsWith("australia/")) return "AU";
+    if (tz === "europe/london") return "UK";
+    return "US";
+  }}
+
+  let state = {{
+    tab: "gpus",
+    region: detectDefaultRegion(),
+    minAmount: "0",
+    stickMin: "0",
+    subcat: "all",
+    vendor: "all",
+    bus: "pcie",
+    extra: "all",
+    modelSlug: "all",
+    maxPrice: "0",
+    search: "",
+    incShip: true,
+    hideTraps: true,
+    sortBy: "unit",
+    sortAsc: true,
+    urlTouched: false
+  }};
+
+  function initStateFromUrl() {{
+    const sp = new URLSearchParams(window.location.search);
+    if (!sp || ![...sp.keys()].length) return;
+    state.urlTouched = true;
+    const r = (sp.get("region") || "").toUpperCase();
+    if (["ALL","US","AU","UK"].includes(r)) state.region = r;
+    const t = (sp.get("tab") || "").toLowerCase();
+    if (TAB_CONFIG[t]) state.tab = t;
+    if (sp.has("min")) state.minAmount = sp.get("min");
+    if (sp.has("stick")) state.stickMin = sp.get("stick");
+    if (sp.has("sub")) state.subcat = sp.get("sub");
+    if (sp.has("vendor")) state.vendor = sp.get("vendor").toLowerCase();
+    if (sp.has("bus") && ["pcie","sxm","all"].includes(sp.get("bus"))) state.bus = sp.get("bus");
+    if (sp.has("extra")) state.extra = sp.get("extra");
+    if (sp.has("model")) state.modelSlug = sp.get("model");
+    if (sp.has("max")) state.maxPrice = sp.get("max");
+    if (sp.has("q")) {{
+      state.search = sp.get("q");
+      document.getElementById("search-box").value = state.search;
+    }}
+    if (sp.has("sort")) {{
+      const [by, asc] = sp.get("sort").split(":");
+      if (["unit","price","pct","amount","bw","bw_cost"].includes(by)) {{
+        state.sortBy = by;
+        state.sortAsc = asc !== "0";
+      }}
+    }}
+  }}
+
+  function buildQueryString(forceRegion) {{
+    const sp = new URLSearchParams();
+    if (forceRegion || state.urlTouched) sp.set("region", state.region);
+    if (state.tab !== "gpus") sp.set("tab", state.tab);
+    if (state.minAmount !== "0") sp.set("min", state.minAmount);
+    if (state.tab === "ram" && state.stickMin !== "0") sp.set("stick", state.stickMin);
+    if (state.subcat !== "all") sp.set("sub", state.subcat);
+    if (state.tab === "gpus" && state.vendor !== "all") sp.set("vendor", state.vendor);
+    if (state.tab === "gpus" && state.bus !== "pcie") sp.set("bus", state.bus);
+    if (state.tab === "nodes" && state.extra !== "all") sp.set("extra", state.extra);
+    if (state.modelSlug !== "all") sp.set("model", state.modelSlug);
+    if (state.maxPrice !== "0") sp.set("max", state.maxPrice);
+    if (state.search.trim()) sp.set("q", state.search.trim());
+    const curSort = `${{state.sortBy}}:${{state.sortAsc ? "1" : "0"}}`;
+    if (curSort !== "unit:1") sp.set("sort", curSort);
+    return sp.toString();
+  }}
+
+  function syncUrl() {{
+    const qs = buildQueryString(false);
+    const next = qs ? `${{window.location.pathname}}?${{qs}}` : window.location.pathname;
+    window.history.replaceState(null, "", next);
+  }}
+
+  function badgeClass(b) {{
+    const s = b.toLowerCase();
+    if (s.includes("trap")) return "trap";
+    if (s.includes("needs") || s.includes("server only") || s.includes("22110") || s.includes("shroud") || s.includes("520b") || s.includes("no fp16")) return "warn";
+    if (s.includes("brand new") || s.includes("psu included") || s.includes("ecc udimm") || s.includes("plp") || s.includes("98%") || s.includes("97%")) return "good";
+    return "";
+  }}
+
+  function esc(s) {{
+    return String(s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+  }}
+
+  function renderSortAndBudgetOptions() {{
+    const sortEl = document.getElementById("sort-select");
+    if (state.tab !== "gpus" && (state.sortBy === "bw" || state.sortBy === "bw_cost")) {{
+      state.sortBy = "unit";
+      state.sortAsc = true;
+    }}
+    const opts = [
+      ["unit:1", "Sort: $/Unit (Low→High)"],
+      ["price:1", "Sort: Total Price (Low→High)"],
+      ["pct:1", "Sort: Best Deal (vs Median)"],
+      ["amount:0", "Sort: Largest Spec"]
+    ];
+    if (state.tab === "gpus") {{
+      opts.push(["bw:0", "Sort: Bandwidth (High→Low)"]);
+      opts.push(["bw_cost:1", "Sort: $/100 GB/s (Low→High)"]);
+    }}
+    const targetVal = `${{state.sortBy}}:${{state.sortAsc ? "1" : "0"}}`;
+    sortEl.innerHTML = opts.map(([v, lbl]) => `<option value="${{v}}" ${{v === targetVal ? "selected" : ""}}>${{esc(lbl)}}</option>`).join("");
+
+    const sym = state.region === "AU" ? "A$" : (state.region === "UK" ? "£" : "$");
+    const maxEl = document.getElementById("max-price-select");
+    const budgets = [
+      ["0", "Max Price: Any"],
+      ["100", `Max: ≤${{sym}}100`],
+      ["200", `Max: ≤${{sym}}200`],
+      ["350", `Max: ≤${{sym}}350`],
+      ["600", `Max: ≤${{sym}}600`],
+      ["1000", `Max: ≤${{sym}}1000`]
+    ];
+    maxEl.innerHTML = budgets.map(([v, lbl]) => `<option value="${{v}}" ${{String(state.maxPrice) === v ? "selected" : ""}}>${{esc(lbl)}}</option>`).join("");
+  }}
+
+  function renderModelSelect() {{
+    const modelEl = document.getElementById("model-select");
+    const counts = new Map();
+    const labels = new Map();
+    ITEMS.forEach(it => {{
+      if (it.tab !== state.tab) return;
+      if (it.is_trap && state.hideTraps) return;
+      if (state.region !== "ALL" && it.region !== state.region) return;
+      if (state.tab === "gpus") {{
+        if (state.bus === "pcie" && it.subcat === "server_sxm") return;
+        if (state.bus === "sxm" && it.subcat !== "server_sxm") return;
+        if (state.vendor !== "all" && !(it.model || "").toLowerCase().includes(state.vendor)) return;
+      }}
+      const key = it.slug;
+      counts.set(key, (counts.get(key) || 0) + 1);
+      if (!labels.has(key)) labels.set(key, it.model);
+    }});
+    const entries = [...counts.entries()].sort((a, b) => (labels.get(a[0]) || "").localeCompare(labels.get(b[0]) || ""));
+    if (state.modelSlug !== "all" && !counts.has(state.modelSlug)) {{
+      // Keep selection if user explicitly navigated via URL, otherwise show it with (0)
+      labels.set(state.modelSlug, state.modelSlug);
+    }}
+    let htmlOpts = `<option value="all" ${{state.modelSlug === "all" ? "selected" : ""}}>Model: All (${{entries.length}})</option>`;
+    entries.forEach(([slug, cnt]) => {{
+      const sel = state.modelSlug === slug ? "selected" : "";
+      htmlOpts += `<option value="${{esc(slug)}}" ${{sel}}>${{esc(labels.get(slug))}} (${{cnt}})</option>`;
+    }});
+    modelEl.innerHTML = htmlOpts;
+  }}
+
+  function renderFilters() {{
+    const cfg = TAB_CONFIG[state.tab];
+    const container = document.getElementById("dynamic-filters");
+    container.innerHTML = cfg.rows.map(r => {{
+      const pills = r.options.map(([val, label]) => {{
+        const active = String(state[r.key]) === String(val) ? "active" : "";
+        return `<button class="pill ${{active}}" data-fkey="${{r.key}}" data-fval="${{esc(val)}}">${{esc(label)}}</button>`;
+      }}).join("");
+      return `<div class="filter-row" style="margin-bottom:4px;"><span class="filter-label">${{esc(r.label)}}</span>${{pills}}</div>`;
+    }}).join("");
+
+    container.querySelectorAll(".pill").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        state.urlTouched = true;
+        state[btn.dataset.fkey] = btn.dataset.fval;
+        renderFilters();
+        renderModelSelect();
+        renderTable();
+        syncUrl();
+      }});
+    }});
+
+    renderSortAndBudgetOptions();
+    renderModelSelect();
+  }}
+
+  function renderTable() {{
+    const q = state.search.trim().toLowerCase();
+    const minAmt = parseFloat(state.minAmount || "0");
+    const stickMin = parseFloat(state.stickMin || "0");
+    const maxBudget = parseFloat(state.maxPrice || "0");
+    const fx = {{ USD: 1.0, GBP: 1.27, AUD: 0.65 }};
+    const unitVal = it => state.incShip ? it.unit_shipped : it.unit_base;
+    const priceVal = it => state.incShip ? it.shipped_total : it.price;
+    const norm = (val, cur) => state.region === "ALL" ? val * (fx[cur] || 1.0) : val;
+
+    let trapsBlocked = 0;
+
+    let list = ITEMS.filter(it => {{
+      if (it.tab !== state.tab) return false;
+      if (state.region !== "ALL" && it.region !== state.region) return false;
+      if (it.unit_amount < minAmt) return false;
+      if (state.modelSlug !== "all" && it.slug !== state.modelSlug) return false;
+      if (maxBudget > 0 && norm(priceVal(it), it.currency) > maxBudget) return false;
+      if (state.subcat !== "all") {{
+        if (state.tab === "gpus" && state.subcat === "server") {{
+          if (it.subcat !== "server" && it.subcat !== "server_sxm") return false;
+        }} else if (it.subcat !== state.subcat) {{
+          return false;
+        }}
+      }}
+      if (state.tab === "gpus") {{
+        if (state.bus === "pcie" && it.subcat === "server_sxm") return false;
+        if (state.bus === "sxm" && it.subcat !== "server_sxm") return false;
+        if (state.vendor !== "all" && !(it.model || "").toLowerCase().includes(state.vendor)) return false;
+      }}
+      if (state.tab === "ram" && stickMin > 0) {{
+        const sGb = it.stick_gb || it.unit_amount || 0;
+        if (sGb < stickMin) return false;
+      }}
+      if (state.tab === "nodes" && state.extra !== "all") {{
+        const m = it.title.match(/\\b(16|32|48|64|96|128|192|256|384|512)\\s*GB\\s*(?:DDR[345]|ECC|RDIMM|UDIMM|RAM|Memory|Unified)/i) || it.title.match(/\\b(16|32|48|64|96|128|192|256|384|512)\\s*GB\\b(?!\\s*(?:SSD|NVMe|HDD|SAS|SATA|M\\.2|Storage|Flash|Drive))/i);
+        const ramGb = m ? parseInt(m[1], 10) : 0;
+        if (ramGb < parseInt(state.extra, 10)) return false;
+      }}
+      if (q) {{
+        const hay = (it.model + " " + it.title + " " + (it.badges || []).join(" ") + " " + (it.ai_note || "")).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }}
+      if (it.is_trap && state.hideTraps) {{
+        trapsBlocked++;
+        return false;
+      }}
+      return true;
+    }});
+
+    list.sort((a, b) => {{
+      let va, vb;
+      if (state.sortBy === "unit") {{ va = norm(unitVal(a), a.currency); vb = norm(unitVal(b), b.currency); }}
+      else if (state.sortBy === "price") {{ va = norm(priceVal(a), a.currency); vb = norm(priceVal(b), b.currency); }}
+      else if (state.sortBy === "pct") {{ va = -a.pct_below_median; vb = -b.pct_below_median; }}
+      else if (state.sortBy === "bw") {{ va = a.bandwidth_gbs || 0; vb = b.bandwidth_gbs || 0; }}
+      else if (state.sortBy === "bw_cost") {{
+        va = (a.bandwidth_gbs > 0) ? norm(priceVal(a), a.currency) / (a.bandwidth_gbs / 100.0) : 999999;
+        vb = (b.bandwidth_gbs > 0) ? norm(priceVal(b), b.currency) / (b.bandwidth_gbs / 100.0) : 999999;
+      }}
+      else {{ va = a.unit_amount; vb = b.unit_amount; }}
+      return state.sortAsc ? (va - vb) : (vb - va);
+    }});
+
+    document.getElementById("trap-count").textContent = trapsBlocked > 0 ? `${{trapsBlocked}} blocked` : "active";
+    document.getElementById("row-count").textContent = `${{list.length}} listings`;
+
+    const tbody = document.getElementById("rows");
+    if (!list.length) {{
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">No tracked deals match this filter combination right now — try widening <strong>Max Price</strong>, clearing <strong>Model</strong>, or switching Region to <strong>All</strong>.</td></tr>`;
+      return;
+    }}
+
+    tbody.innerHTML = list.map(it => {{
+      const u = unitVal(it).toFixed(2);
+      const p = priceVal(it).toFixed(2);
+      const shipNote = state.incShip
+        ? (it.shipping > 0 ? `(incl. ${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship)` : `(free ship)`)
+        : (it.shipping > 0 ? `+${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship` : `free ship`);
+      const medBadge = it.pct_below_median >= 5 && !it.is_trap
+        ? `<span class="deal-good">-${{it.pct_below_median.toFixed(0)}}% vs med</span>`
+        : `<span class="mono" style="color:var(--muted);">${{it.currency_symbol}}${{it.median_30d.toFixed(0)}} med</span>`;
+      const badges = (it.badges || []).map(b => `<span class="badge ${{badgeClass(b)}}">${{esc(b)}}</span>`).join("");
+
+      let specCell = it.tab === "nodes" ? "1 Node" : esc(`${{it.unit_amount}} ${{it.unit_label}}`);
+      if (it.tab === "gpus" && it.bandwidth_gbs > 0) {{
+        specCell += `<div style="color:var(--muted);font-size:11px;">${{it.bandwidth_gbs}} GB/s</div>`;
+      }} else if (it.tab === "ram" && it.stick_gb > 0 && it.stick_gb < it.unit_amount) {{
+        specCell += `<div style="color:var(--muted);font-size:11px;">${{it.stick_gb}}GB/stick</div>`;
+      }}
+
+      const noteHtml = it.ai_note ? `<div class="ai-note">${{esc(it.ai_note)}}</div>` : "";
+
+      return `<tr class="${{it.is_trap ? 'trap-row' : ''}}">
+        <td class="unit-price">${{esc(it.currency_symbol)}}${{u}}<span style="color:var(--muted);font-weight:400;font-size:11px;">/${{esc(it.unit_label)}}</span></td>
+        <td class="mono"><strong>${{esc(it.currency_symbol)}}${{p}}</strong><div style="color:var(--muted);font-size:11px;">${{esc(shipNote)}}</div></td>
+        <td>${{medBadge}}</td>
+        <td class="mono">${{specCell}}</td>
+        <td class="mono">${{esc(it.region)}}</td>
+        <td>
+          <div><a href="${{esc(it.url)}}" target="_blank" rel="nofollow sponsored noopener"><strong>${{esc(it.title)}}</strong></a></div>
+          <div>${{badges}} <a href="/guides/${{esc(it.slug)}}/" style="font-size:11.5px;margin-left:4px;">[${{esc(it.model)}} specs &amp; guide]</a></div>
+          ${{noteHtml}}
+        </td>
+        <td><a class="buy-btn" href="${{esc(it.url)}}" target="_blank" rel="nofollow sponsored noopener">View on eBay ↗</a></td>
+      </tr>`;
+    }}).join("");
+  }}
+
+  initStateFromUrl();
+
+  document.querySelectorAll(".region-btn").forEach(btn => {{
+    btn.classList.toggle("active", btn.dataset.region === state.region);
+    btn.addEventListener("click", () => {{
+      state.urlTouched = true;
+      state.region = btn.dataset.region;
+      localStorage.setItem("cv_region", state.region);
+      document.querySelectorAll(".region-btn").forEach(b => b.classList.toggle("active", b.dataset.region === state.region));
+      renderSortAndBudgetOptions();
+      renderModelSelect();
+      renderTable();
+      syncUrl();
+    }});
+  }});
+
+  document.querySelectorAll(".tab-btn").forEach(btn => {{
+    btn.classList.toggle("active", btn.dataset.tab === state.tab);
+    btn.addEventListener("click", () => {{
+      state.urlTouched = true;
+      state.tab = btn.dataset.tab;
+      state.minAmount = "0";
+      state.stickMin = "0";
+      state.subcat = "all";
+      state.vendor = "all";
+      state.bus = "pcie";
+      state.extra = "all";
+      state.modelSlug = "all";
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
+      renderFilters();
+      renderTable();
+      syncUrl();
+    }});
+  }});
+
+  document.getElementById("model-select").addEventListener("change", e => {{
+    state.urlTouched = true;
+    state.modelSlug = e.target.value;
+    renderTable();
+    syncUrl();
+  }});
+
+  document.getElementById("max-price-select").addEventListener("change", e => {{
+    state.urlTouched = true;
+    state.maxPrice = e.target.value;
+    renderTable();
+    syncUrl();
+  }});
+
+  document.getElementById("search-box").addEventListener("input", e => {{
+    state.urlTouched = true;
+    state.search = e.target.value;
+    renderTable();
+    syncUrl();
+  }});
+
+  document.getElementById("sort-select").addEventListener("change", e => {{
+    state.urlTouched = true;
+    const [by, asc] = e.target.value.split(":");
+    state.sortBy = by;
+    state.sortAsc = asc === "1";
+    renderTable();
+    syncUrl();
+  }});
+
+  document.getElementById("inc-ship").addEventListener("change", e => {{ state.incShip = e.target.checked; renderTable(); }});
+  document.getElementById("hide-traps").addEventListener("change", e => {{
+    state.hideTraps = e.target.checked;
+    renderModelSelect();
+    renderTable();
+  }});
+
+  document.getElementById("copy-link-btn").addEventListener("click", () => {{
+    const qs = buildQueryString(true);
+    const shareUrl = `${{window.location.origin}}${{window.location.pathname}}${{qs ? "?" + qs : ""}}`;
+    const btn = document.getElementById("copy-link-btn");
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(shareUrl).then(() => {{
+        btn.textContent = "✓ Copied!";
+        setTimeout(() => {{ btn.textContent = "🔗 Copy Link"; }}, 1600);
+      }});
+    }} else {{
+      window.prompt("Copy shareable view link:", shareUrl);
+    }}
+  }});
+
+  document.querySelectorAll("th[data-sort]").forEach(th => {{
+    th.addEventListener("click", () => {{
+      state.urlTouched = true;
+      const key = th.dataset.sort;
+      if (state.sortBy === key) state.sortAsc = !state.sortAsc;
+      else {{ state.sortBy = key; state.sortAsc = true; }}
+      renderSortAndBudgetOptions();
+      renderTable();
+      syncUrl();
+    }});
+  }});
+
+  renderFilters();
+  renderTable();
+
+  const themeBtn = document.getElementById("theme-toggle");
+  function applyTheme(t) {{
+    document.documentElement.setAttribute("data-theme", t);
+    themeBtn.textContent = t === "dark" ? "☀️ Day" : "🌙 Dark";
+    localStorage.setItem("cv_theme", t);
+  }}
+  applyTheme(localStorage.getItem("cv_theme") || "light");
+  themeBtn.addEventListener("click", () => {{
+    const cur = document.documentElement.getAttribute("data-theme") || "light";
+    applyTheme(cur === "dark" ? "light" : "dark");
+  }});
+  </script>
+</body>
+</html>
+"""
+
+
+def build_guide_page(slug: str, group: list[dict], built_ts: str) -> str:
+    clean = [x for x in group if not x.get("is_trap")] or group
+    title_model = clean[0]["model"]
+    tab = clean[0]["tab"]
+    spec_info = SLUG_SPECS.get(slug, {})
+    summary_text = spec_info.get(
+        "summary",
+        f"Live shipped eBay price benchmarks and deterministic spec checks for {title_model} across US, AU, and UK.",
+    )
+    specs_list = spec_info.get("specs", [])
+
+    # Single-currency AggregateOffer (prefer US -> UK -> AU so currencies never mix in Schema.org)
+    by_reg: dict[str, list[dict]] = {}
+    for x in clean:
+        by_reg.setdefault(x.get("region", "US"), []).append(x)
+
+    schema_group = by_reg.get("US") or by_reg.get("UK") or by_reg.get("AU") or clean
+    low_price = min(x["shipped_total"] for x in schema_group)
+    high_price = max(x["shipped_total"] for x in schema_group)
+    schema_currency = schema_group[0]["currency"]
+
+    schema = {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": title_model,
+        "description": summary_text,
+        "offers": {
+            "@type": "AggregateOffer",
+            "lowPrice": f"{low_price:.2f}",
+            "highPrice": f"{high_price:.2f}",
+            "priceCurrency": schema_currency,
+            "offerCount": len(schema_group),
+        },
+    }
+
+    specs_html = ""
+    if specs_list:
+        kv_items = "\n".join(
+            f'<div class="spec-kv"><span>{html.escape(k)}</span><strong>{html.escape(v)}</strong></div>'
+            for k, v in specs_list
+        )
+        specs_html = f'<div class="spec-grid">{kv_items}</div>'
+
+    region_sections = []
+    for reg in ("US", "AU", "UK"):
+        r_items = sorted(by_reg.get(reg, []), key=lambda x: x["unit_shipped"])
+        if not r_items:
+            continue
+        rows_html = "\n".join(
+            f"""<tr>
+              <td class="unit-price">{html.escape(x['currency_symbol'])}{x['unit_shipped']:.2f}/{html.escape(x['unit_label'])}</td>
+              <td class="mono"><strong>{html.escape(x['currency_symbol'])}{x['shipped_total']:.2f}</strong></td>
+              <td>
+                <a href="{html.escape(x['url'])}" target="_blank" rel="nofollow sponsored noopener"><strong>{html.escape(x['title'])}</strong></a>
+                <div>{" ".join(f'<span class="badge">{html.escape(b)}</span>' for b in (x.get('badges') or []))}</div>
+              </td>
+              <td><a class="buy-btn" href="{html.escape(x['url'])}" target="_blank" rel="nofollow sponsored noopener">View on eBay ↗</a></td>
+            </tr>"""
+            for x in r_items
+        )
+        deep_url = f"/?region={reg}&tab={urllib.parse.quote(tab)}&model={urllib.parse.quote(slug)}"
+        if clean[0].get("subcat") == "server_sxm":
+            deep_url += "&bus=sxm"
+        region_sections.append(f"""
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;margin:20px 0 6px;gap:8px;">
+          <h3 style="margin:0;font-size:15px;">{html.escape(REGION_LABELS.get(reg, reg))}</h3>
+          <a href="{html.escape(deep_url)}" style="font-size:12.5px;">Open in live filterable tracker →</a>
+        </div>
+        <div class="table-wrap" style="margin-top:6px;">
+          <table>
+            <thead><tr><th>Shipped $/Unit</th><th>Shipped Total</th><th>Tracked Listing &amp; Badges</th><th>Link</th></tr></thead>
+            <tbody>{rows_html}</tbody>
+          </table>
+        </div>""")
+
+    meta_desc = summary_text[:155].rsplit(" ", 1)[0] + "..." if len(summary_text) > 158 else summary_text
+    best_overall = min(schema_group, key=lambda x: x["unit_shipped"])
+    og_title = f"{title_model} — From {best_overall['currency_symbol']}{best_overall['unit_shipped']:.2f}/{best_overall['unit_label']} ({best_overall['region']})"
+    bw = spec_info.get("bandwidth_gbs")
+    if bw:
+        og_title += f" · {bw} GB/s"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title_model)} Used Price Tracker, Bandwidth &amp; Homelab Guide — CheapVRAM</title>
+  <meta name="description" content="{html.escape(meta_desc)}">
+  <link rel="canonical" href="{SITE_URL}/guides/{html.escape(slug)}/">
+  {og_tags(og_title, meta_desc, f"{SITE_URL}/guides/{slug}/")}
+  <style>{SHARED_CSS}</style>
+  <script type="application/ld+json">{json.dumps(schema)}</script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1><a href="/" style="color:inherit;text-decoration:none;">Cheap<span>VRAM</span></a></h1>
+        <span class="tagline"><a href="/?tab={html.escape(tab)}&amp;model={html.escape(slug)}">← Filter {html.escape(title_model)} in Interactive Tracker</a></span>
+      </div>
+    </header>
+    <div class="disclosure-bar">
+      <span><strong>Affiliate Disclosure:</strong> As an eBay Partner, CheapVRAM may earn a commission from qualifying purchases at no extra cost to you.</span>
+      <span class="mono">Updated: {html.escape(built_ts)}</span>
+    </div>
+    <h2 style="margin:20px 0 6px;">{html.escape(title_model)} — Used Price &amp; Compatibility Guide</h2>
+    <div class="spec-card">
+      <p style="margin:0;line-height:1.55;">{html.escape(summary_text)}</p>
+      {specs_html}
+    </div>
+    {"".join(region_sections)}
+    <footer>
+      <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+
+def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: str) -> str:
+    rows_html = []
+    for label, slug in comp["models"]:
+        grp = by_slug.get(slug, [])
+        spec_info = SLUG_SPECS.get(slug, {})
+        bw = spec_info.get("bandwidth_gbs", 0)
+        bw_str = f"{bw:,} GB/s" if bw else "—"
+
+        def low_str(reg: str) -> str:
+            r_items = [x for x in grp if x.get("region") == reg]
+            if not r_items:
+                return "—"
+            best = min(r_items, key=lambda x: x["shipped_total"])
+            return f"{best['currency_symbol']}{best['shipped_total']:,.0f} ({best['currency_symbol']}{best['unit_shipped']:.2f}/{best['unit_label']})"
+
+        rows_html.append(f"""<tr>
+          <td>
+            <a href="/guides/{html.escape(slug)}/"><strong>{html.escape(label)}</strong></a>
+            <div class="ai-note">{html.escape(spec_info.get("short_note", ""))}</div>
+          </td>
+          <td class="mono">{html.escape(bw_str)}</td>
+          <td class="mono">{html.escape(low_str("US"))}</td>
+          <td class="mono">{html.escape(low_str("AU"))}</td>
+          <td class="mono">{html.escape(low_str("UK"))}</td>
+          <td><a class="buy-btn" href="/guides/{html.escape(slug)}/">Guide →</a></td>
+        </tr>""")
+
+    verdict = comp["verdict"]
+    meta_desc = verdict[:155].rsplit(" ", 1)[0] + "..." if len(verdict) > 158 else verdict
+    page_url = f"{SITE_URL}/guides/{comp['slug']}/"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(comp["title"])} — Live eBay Price Comparison — CheapVRAM</title>
+  <meta name="description" content="{html.escape(meta_desc)}">
+  <link rel="canonical" href="{html.escape(page_url)}">
+  {og_tags(comp["title"], meta_desc, page_url)}
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1><a href="/" style="color:inherit;text-decoration:none;">Cheap<span>VRAM</span></a></h1>
+        <span class="tagline"><a href="{html.escape(comp["deep_url"])}">← Open in Live Interactive Tracker</a></span>
+      </div>
+    </header>
+    <div class="disclosure-bar">
+      <span><strong>Affiliate Disclosure:</strong> As an eBay Partner, CheapVRAM may earn a commission from qualifying purchases at no extra cost to you.</span>
+      <span class="mono">Updated: {html.escape(built_ts)}</span>
+    </div>
+    <h2 style="margin:20px 0 6px;">{html.escape(comp["title"])}</h2>
+    <div class="spec-card">
+      <p style="margin:0;line-height:1.55;"><strong>Homelab Verdict:</strong> {html.escape(verdict)}</p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Hardware &amp; Spec Notes</th><th>Bandwidth</th><th>US Low</th><th>AU Low</th><th>UK Low</th><th>Details</th></tr></thead>
+        <tbody>{"".join(rows_html)}</tbody>
+      </table>
+    </div>
+    <footer>
+      <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+
+def build_static_info_pages() -> None:
+    about_dir = DIST / "about"
+    about_dir.mkdir(parents=True, exist_ok=True)
+    (about_dir / "index.html").write_text(f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How CheapVRAM Works — Spec-Checked Used Hardware Index</title>
+  <link rel="canonical" href="{SITE_URL}/about/">
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  <div class="wrap prose">
+    <h1><a href="/" style="color:var(--text);text-decoration:none;">Cheap<span style="color:var(--accent);">VRAM</span></a> — How It Works</h1>
+    <p>Buying used GPUs, ECC server RAM, enterprise SAS/NVMe storage, and 1L Mini-PCs on eBay is full of traps: heatsink-only GPU shells, SXM2 mezzanine cards mixed into PCIe searches, single-stick listings disguised as kits, Registered RDIMMs that refuse to boot in Xeon-E / Ryzen Unbuffered boards, and 12Gb/s SAS or 520-byte NetApp drives sold to buyers without an HBA.</p>
+    <h2>What CheapVRAM v1.1 Does Differently</h2>
+    <ul>
+      <li><strong>True Shipped $/Unit &amp; GPU Bandwidth Math:</strong> Every GPU (`$/GB VRAM` + `GB/s` memory bandwidth), memory kit (`$/GB` + per-stick density), and drive (`$/TB`) includes shipping by default across US, AU, and UK marketplaces.</li>
+      <li><strong>Dual-Sort Floor + Freshness Window:</strong> Alternates lowest-price sweeps (`limit=100` with category &amp; price-floor guards) and newly-listed sweeps every hour, while automatically expiring stale/sold listings within hours.</li>
+      <li><strong>Pre-Filtered Trap Removal:</strong> "For parts / not working" conditions, adapter/cable accessories, heatsink-only shells, drive trays, `<70%` SMART health drives, and `<30%` price anomalies are flagged automatically via deterministic rules.</li>
+      <li><strong>Shareable Deep Links &amp; Zero Bloat:</strong> Pure static HTML, URL-synced filters (`🔗 Copy Link`), no popups, no ad networks.</li>
+    </ul>
+    <p><a href="/">← Return to Live Price Tracker</a></p>
+  </div>
+</body>
+</html>
+""", encoding="utf-8")
+
+    priv_dir = DIST / "privacy"
+    priv_dir.mkdir(parents=True, exist_ok=True)
+    (priv_dir / "index.html").write_text(f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy &amp; Affiliate Disclosure — CheapVRAM</title>
+  <link rel="canonical" href="{SITE_URL}/privacy/">
+  <style>{SHARED_CSS}</style>
+</head>
+<body>
+  <div class="wrap prose">
+    <h1>Privacy &amp; Affiliate Disclosure</h1>
+    <p><strong>eBay Partner Network Disclosure:</strong> CheapVRAM participates in the eBay Partner Network, an affiliate program designed to provide a means for sites to earn fees by linking to eBay.com, eBay.com.au, eBay.co.uk, and affiliated sites. When you click on links to various merchants on this site and make a purchase, this can result in this site earning a commission at no additional cost to you.</p>
+    <p><strong>Privacy &amp; Cookies:</strong> CheapVRAM itself stores only your selected marketplace region and theme preference in your browser's local storage and runs zero third-party ad trackers. When clicking outbound links to eBay, eBay may set standard affiliate attribution cookies in accordance with eBay's Privacy Notice.</p>
+    <p><a href="/">← Return to CheapVRAM</a></p>
+  </div>
+</body>
+</html>
+""", encoding="utf-8")
+
+
+def main() -> None:
+    src_file = DATA_FILE if DATA_FILE.exists() else SEED_FILE
+    raw_items = json.loads(src_file.read_text(encoding="utf-8"))
+    items = enrich_items(raw_items)
+    built_ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    DIST.mkdir(parents=True, exist_ok=True)
+
+    # Group guides by slug
+    by_slug: dict[str, list[dict]] = {}
+    for it in items:
+        if not it.get("is_trap"):
+            by_slug.setdefault(it["slug"], []).append(it)
+
+    guides_meta = []
+    for slug, grp in sorted(by_slug.items()):
+        us_grp = [x for x in grp if x.get("region") == "US"] or grp
+        best = min(us_grp, key=lambda x: x["unit_shipped"])
+        guides_meta.append({
+            "slug": slug,
+            "title": grp[0]["model"],
+            "count": len(grp),
+            "best_unit": f"{best['currency_symbol']}{best['unit_shipped']:.2f}/{best['unit_label']}",
+        })
+        gdir = DIST / "guides" / slug
+        gdir.mkdir(parents=True, exist_ok=True)
+        (gdir / "index.html").write_text(build_guide_page(slug, grp, built_ts), encoding="utf-8")
+
+    (DIST / "index.html").write_text(build_index_html(items, guides_meta, built_ts), encoding="utf-8")
+    for comp in COMPARISON_GUIDES:
+        cdir = DIST / "guides" / comp["slug"]
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "index.html").write_text(build_comparison_page(comp, by_slug, built_ts), encoding="utf-8")
+
+    (DIST / "favicon.svg").write_text(FAVICON_SVG, encoding="utf-8")
+    og_src = ROOT / "assets" / "og-card.png"
+    if og_src.exists():
+        shutil.copy2(og_src, DIST / "og-card.png")
+    build_static_info_pages()
+
+    # RSS Feed
+    rss_items = "\n".join(
+        f"""    <item>
+      <title>{html.escape(f"[{x['region']}] {x['model']} — {x['currency_symbol']}{x['shipped_total']:.2f} ({x['currency_symbol']}{x['unit_shipped']:.2f}/{x['unit_label']})")}</title>
+      <link>{html.escape(x['url'])}</link>
+      <guid isPermaLink="false">{html.escape(x['id'])}</guid>
+      <description>{html.escape(x.get('ai_note',''))}</description>
+    </item>"""
+        for x in items if not x.get("is_trap") and x.get("pct_below_median", 0) >= 10
+    )
+    (DIST / "feed.xml").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>CheapVRAM — Under-Median LLM &amp; Homelab Hardware Deals</title>
+    <link>{SITE_URL}/</link>
+    <description>Spec-checked used GPU, ECC RAM, SAS/NVMe storage &amp; Mini-PC deals.</description>
+{rss_items}
+  </channel>
+</rss>
+""", encoding="utf-8")
+
+    # Sitemap & robots.txt
+    guide_slugs = sorted(set(by_slug.keys()) | {c["slug"] for c in COMPARISON_GUIDES})
+    urls = [f"{SITE_URL}/", f"{SITE_URL}/about/", f"{SITE_URL}/privacy/"] + [
+        f"{SITE_URL}/guides/{slug}/" for slug in guide_slugs
+    ]
+    sitemap_entries = "\n".join(f"  <url><loc>{u}</loc></url>" for u in urls)
+    (DIST / "sitemap.xml").write_text(
+        f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{sitemap_entries}\n</urlset>\n',
+        encoding="utf-8",
+    )
+    (DIST / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}/sitemap.xml\n", encoding="utf-8")
+    print(f"Built {len(items)} items and {len(guide_slugs)} SEO guide pages into {DIST}")
+
+
+if __name__ == "__main__":
+    main()

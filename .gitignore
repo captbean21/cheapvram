@@ -1,0 +1,9 @@
+data/*.db
+data/listings.json
+dist/
+*.env
+.env
+__pycache__/
+*.pyc
+*.bak
+.DS_Store

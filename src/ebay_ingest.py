@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""
+eBay Browse API Ingester + SQLite Deduplication + 30-Day Per-Unit Median Engine.
+Uses official eBay OAuth2 client_credentials + item_summary/search.
+Alternates sort=price (even UTC hours) and sort=newlyListed (odd UTC hours) at limit=100.
+"""
+import base64
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import statistics
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from config_targets import MARKETPLACES, TARGETS
+
+ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = ROOT / "data" / "cheapvram.db"
+
+TRAP_REGEX = re.compile(
+    r"\b(for parts|not working|broken|defective|faulty|spares|repair|as-is|as is|untested|"
+    r"no post|no display|artifact|code 43|no gpu|no core|no vram|heatsink only|cooler only|"
+    r"shroud only|fan only|bracket only|cable only|caddy only|tray only|empty box|box only|"
+    r"fan shell|radiator|heat dissipation|modification fan|cooling fan|blower fan|replacement fan|"
+    r"cooling shroud|gpu fan|water ?block|backplate|thermal pad|power cable|adapter cable|"
+    r"bios locked|mdm locked|computrace|password locked)\b",
+    re.IGNORECASE,
+)
+
+NODE_TRAP_REGEX = re.compile(
+    r"\b(caddy|tray|bezel|rail|riser|vesa|mount|motherboard only|chassis only|power supply only|ac adapter only|"
+    r"dac cable|cable|license|licence|stand|memory for|ram for|ssd for|for dell|for hp)\b",
+    re.IGNORECASE,
+)
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS listings (
+            item_id TEXT PRIMARY KEY,
+            tab TEXT NOT NULL,
+            subcat TEXT NOT NULL,
+            region TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            model TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            price REAL NOT NULL,
+            shipping REAL NOT NULL,
+            shipped_total REAL NOT NULL,
+            unit_amount REAL NOT NULL,
+            unit_label TEXT NOT NULL,
+            condition TEXT,
+            affiliate_url TEXT,
+            query TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            audited INTEGER DEFAULT 0,
+            is_trap INTEGER DEFAULT 0,
+            badges_json TEXT DEFAULT '[]',
+            ai_note TEXT DEFAULT '',
+            has_psu INTEGER DEFAULT 0,
+            has_ecc INTEGER DEFAULT 0,
+            stick_gb REAL DEFAULT 0
+        )
+    """)
+    try:
+        conn.execute("ALTER TABLE listings ADD COLUMN stick_gb REAL DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    conn.commit()
+
+
+def get_ebay_oauth_token(client_id: str, client_secret: str) -> str:
+    creds = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+    body = urllib.parse.urlencode({
+        "grant_type": "client_credentials",
+        "scope": "https://api.ebay.com/oauth/api_scope",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.ebay.com/identity/v1/oauth2/token",
+        data=body,
+        headers={
+            "Authorization": f"Basic {creds}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))["access_token"]
+
+
+def search_browse_api(
+    token: str,
+    marketplace_id: str,
+    country_code: str,
+    query: str,
+    campid: str,
+    limit: int = 100,
+    min_price: float = 0,
+    category_ids: str = "",
+    sort: str = "newlyListed",
+) -> list[dict]:
+    flt = f"buyingOptions:{{FIXED_PRICE}},itemLocationCountry:{country_code}"
+    if min_price > 0:
+        flt += f",price:[{max(1, int(round(min_price)))}..]"
+    q_params = {
+        "q": query,
+        "filter": flt,
+        "sort": sort,
+        "limit": str(limit),
+    }
+    if category_ids:
+        q_params["category_ids"] = category_ids
+    params = urllib.parse.urlencode(q_params)
+    url = f"https://api.ebay.com/buy/browse/v1/item_summary/search?{params}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-EBAY-C-MARKETPLACE-ID": marketplace_id,
+    }
+    if campid:
+        headers["X-EBAY-C-ENDUSERCTX"] = f"affiliateCampaignId={campid},affiliateReferenceId=cheapvram"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8")).get("itemSummaries", [])
+    except urllib.error.HTTPError as e:
+        print(f"[WARN] Browse API {marketplace_id} ({sort}) '{query[:30]}' -> HTTP {e.code}")
+        return []
+
+
+def compute_30d_medians(conn: sqlite3.Connection) -> dict[tuple[str, str], float]:
+    """Returns 30-day median PER-UNIT shipped price keyed by (slug, region)."""
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat()
+    rows = conn.execute(
+        "SELECT slug, region, shipped_total, unit_amount FROM listings WHERE is_trap = 0 AND last_seen >= ?",
+        (cutoff,),
+    ).fetchall()
+    buckets: dict[tuple[str, str], list[float]] = {}
+    for slug, region, total, u_amt in rows:
+        amt = max(float(u_amt or 1.0), 0.01)
+        buckets.setdefault((slug, region), []).append(float(total) / amt)
+    return {k: round(statistics.median(v), 4) for k, v in buckets.items() if v}
+
+
+def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str = "auto") -> int:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    init_db(conn)
+
+    token = get_ebay_oauth_token(client_id, client_secret)
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    now = now_dt.isoformat()
+    if sort_mode == "auto":
+        effective_sort = "price" if (now_dt.hour % 2 == 0) else "newlyListed"
+    else:
+        effective_sort = sort_mode
+    new_count = 0
+
+    domain_map = {"US": "ebay.com/", "AU": "ebay.com.au/", "UK": "ebay.co.uk/"}
+    country_map = {"US": "US", "AU": "AU", "UK": "GB"}
+    fx_floor_scale = {"USD": 1.0, "GBP": 0.75, "AUD": 1.35}
+
+    for region, mkt_id, expected_cur in MARKETPLACES:
+        cc = country_map[region]
+        req_dom = domain_map[region]
+        cur_scale = fx_floor_scale.get(expected_cur, 1.0)
+        for tgt in TARGETS:
+            base_min = float(tgt.get("min_price", 0))
+            scaled_min = base_min * cur_scale if base_min > 0 else 0.0
+            items = search_browse_api(
+                token,
+                mkt_id,
+                cc,
+                tgt["query"],
+                campid,
+                limit=100,
+                min_price=scaled_min,
+                category_ids=str(tgt.get("category_ids", "")),
+                sort=effective_sort,
+            )
+            for it in items:
+                item_id = it.get("itemId")
+                title = (it.get("title") or "").strip()
+                price_obj = it.get("price") or {}
+                aff_url = it.get("itemAffiliateWebUrl") or it.get("itemWebUrl") or ""
+                if not item_id or not title or not price_obj.get("value") or req_dom not in aff_url:
+                    continue
+                price = float(price_obj["value"])
+                cur = price_obj.get("currency", expected_cur)
+                if cur != expected_cur:
+                    continue
+
+                ship = 0.0
+                ship_opts = it.get("shippingOptions") or []
+                if ship_opts and ship_opts[0].get("shippingCost", {}).get("value"):
+                    ship = float(ship_opts[0]["shippingCost"]["value"])
+
+                total = round(price + ship, 2)
+                cond = it.get("condition") or "Used"
+                cond_id = str(it.get("conditionId") or "")
+                seller_fb = float((it.get("seller") or {}).get("feedbackPercentage") or 100.0)
+                pre_trap = 1 if (
+                    TRAP_REGEX.search(title)
+                    or (tgt["tab"] == "nodes" and NODE_TRAP_REGEX.search(title))
+                    or cond_id == "7000"
+                    or seller_fb < 95.0
+                ) else 0
+                unit_amt = float(tgt["unit_amount"]) if tgt["unit_amount"] > 0 else 1.0
+
+                exists = conn.execute("SELECT 1 FROM listings WHERE item_id = ?", (item_id,)).fetchone()
+                if exists:
+                    conn.execute(
+                        "UPDATE listings SET price=?, shipping=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=? WHERE item_id=?",
+                        (price, ship, total, cond, now, aff_url, item_id),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO listings (
+                            item_id, tab, subcat, region, currency, model, slug, title,
+                            price, shipping, shipped_total, unit_amount, unit_label,
+                            condition, affiliate_url, query, first_seen, last_seen,
+                            audited, is_trap
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            item_id, tgt["tab"], tgt["subcat"], region, cur,
+                            tgt["model"], tgt["slug"], title,
+                            price, ship, total, unit_amt, tgt["unit_label"],
+                            cond, aff_url, tgt["query"], now, now,
+                            0, pre_trap,
+                        ),
+                    )
+                    new_count += 1
+            time.sleep(0.25)
+    conn.commit()
+    conn.close()
+    print(f"Ingest ({effective_sort}, limit=100): {new_count} new listings")
+    return new_count
