@@ -46,6 +46,12 @@ TARGETS = [
      "query": "RTX 4090 24GB -parts -cooler -waterblock -box -broken", "unit_amount": 24, "unit_label": "GB"},
     {"tab": "gpus", "subcat": "consumer", "min_price": 140, "category_ids": "27386", "model": "Intel Arc A770 16GB", "slug": "intel-arc-a770-16gb",
      "query": "Intel Arc A770 16GB -8GB -parts -box", "unit_amount": 16, "unit_label": "GB"},
+    {"tab": "gpus", "subcat": "consumer", "min_price": 300, "category_ids": "27386", "model": "NVIDIA RTX 5060 Ti 16GB", "slug": "nvidia-rtx-5060-ti-16gb",
+     "query": "RTX 5060 Ti 16GB -8GB -parts -box", "unit_amount": 16, "unit_label": "GB"},
+    {"tab": "gpus", "subcat": "consumer", "min_price": 500, "category_ids": "27386", "model": "NVIDIA RTX 5070 Ti 16GB", "slug": "nvidia-rtx-5070-ti-16gb",
+     "query": "RTX 5070 Ti 16GB -parts -box", "unit_amount": 16, "unit_label": "GB"},
+    {"tab": "gpus", "subcat": "consumer", "min_price": 1400, "category_ids": "27386", "model": "NVIDIA RTX 5090 32GB", "slug": "nvidia-rtx-5090-32gb",
+     "query": "RTX 5090 32GB -parts -cooler -waterblock -box -broken", "unit_amount": 32, "unit_label": "GB"},
 
     # --- RAM & Server Memory ---
     {"tab": "ram", "subcat": "ddr4_ecc_udimm", "min_price": 12, "category_ids": "170083", "model": "16GB DDR4 ECC UDIMM", "slug": "ddr4-ecc-udimm-server-memory",
@@ -64,6 +70,10 @@ TARGETS = [
      "query": "DDR4 SODIMM 16GB", "unit_amount": 16, "unit_label": "GB"},
     {"tab": "ram", "subcat": "sodimm", "min_price": 25, "category_ids": "170083", "model": "32GB DDR4 SODIMM", "slug": "ddr4-sodimm-16gb-32gb",
      "query": "DDR4 SODIMM 32GB", "unit_amount": 32, "unit_label": "GB"},
+    {"tab": "ram", "subcat": "sodimm", "min_price": 45, "category_ids": "170083", "model": "32GB DDR5 SODIMM", "slug": "ddr5-sodimm-32gb-64gb",
+     "query": "DDR5 SODIMM 32GB", "unit_amount": 32, "unit_label": "GB"},
+    {"tab": "ram", "subcat": "sodimm", "min_price": 90, "category_ids": "170083", "model": "64GB DDR5 SODIMM", "slug": "ddr5-sodimm-32gb-64gb",
+     "query": "DDR5 SODIMM 64GB", "unit_amount": 64, "unit_label": "GB"},
     {"tab": "ram", "subcat": "desktop_udimm", "min_price": 25, "category_ids": "170083", "model": "32GB DDR4-3200 Desktop RAM", "slug": "ddr4-desktop-udimm",
      "query": "DDR4 3200 32GB -ECC -RDIMM -SODIMM", "unit_amount": 32, "unit_label": "GB"},
     {"tab": "ram", "subcat": "desktop_udimm", "min_price": 25, "category_ids": "170083", "model": "32GB DDR4-3600 Desktop RAM", "slug": "ddr4-desktop-udimm",
@@ -98,6 +108,10 @@ TARGETS = [
      "query": "3.5 SATA 8TB enterprise", "unit_amount": 8.0, "unit_label": "TB"},
     {"tab": "storage", "subcat": "sata_35", "min_price": 80, "model": "14TB 3.5\" SATA Exos HDD", "slug": "3-5-sata-enterprise-hdd",
      "query": "Exos 14TB SATA", "unit_amount": 14.0, "unit_label": "TB"},
+    {"tab": "storage", "subcat": "sata_35", "min_price": 110, "model": "18TB 3.5\" SATA Enterprise HDD", "slug": "3-5-sata-enterprise-hdd",
+     "query": "18TB SATA enterprise", "unit_amount": 18.0, "unit_label": "TB"},
+    {"tab": "storage", "subcat": "sata_35", "min_price": 130, "model": "20TB 3.5\" SATA Enterprise HDD", "slug": "3-5-sata-enterprise-hdd",
+     "query": "20TB SATA enterprise", "unit_amount": 20.0, "unit_label": "TB"},
     {"tab": "storage", "subcat": "sata_25", "min_price": 45, "model": "Intel S4510 1.92TB 2.5\" SATA SSD", "slug": "2-5-sata-enterprise-ssd",
      "query": "Intel S4510 1.92TB SATA", "unit_amount": 1.92, "unit_label": "TB"},
 
@@ -458,6 +472,56 @@ SLUG_SPECS = {
             ("Homelab Fit", "64GB–128GB desktop Proxmox & hybrid GPU+CPU offload rigs"),
         ],
         "summary": "Standard desktop DDR4 memory for upgrading AM4 and Intel LGA1200/1700 homelab boxes to 64GB or 128GB for partial MoE layer offloading alongside a dedicated GPU.",
+    },
+
+    "nvidia-rtx-5060-ti-16gb": {
+        "bandwidth_gbs": 448,
+        "short_note": "448 GB/s GDDR7 (128-bit) · Blackwell sm_120 (FP4) · 180W · 55% faster RAM than 4060 Ti 16GB",
+        "specs": [
+            ("VRAM & Bus", "16 GB GDDR7 (128-bit)"),
+            ("Memory Bandwidth", "448 GB/s"),
+            ("Architecture", "Blackwell GB206 (CUDA sm_120 · FP4/FP8)"),
+            ("TDP & Power", "180W · Single 8-pin PCIe power"),
+            ("Form Factor", "Compact dual-slot consumer card"),
+            ("Local LLM Fit", "14B–24B Q4_K_M + native FP4 TensorRT/vLLM"),
+        ],
+        "summary": "GDDR7 jumps the 128-bit 16GB tier from 288 GB/s (4060 Ti) up to 448 GB/s while adding Blackwell FP4 Tensor Cores at 180W on a standard 8-pin PCIe plug.",
+    },
+    "nvidia-rtx-5070-ti-16gb": {
+        "bandwidth_gbs": 896,
+        "short_note": "896 GB/s GDDR7 (256-bit) · Blackwell sm_120 (FP4) · 300W · Nearly 3090-class bandwidth",
+        "specs": [
+            ("VRAM & Bus", "16 GB GDDR7 (256-bit)"),
+            ("Memory Bandwidth", "896 GB/s"),
+            ("Architecture", "Blackwell GB203 (CUDA sm_120 · FP4/FP8)"),
+            ("TDP & Power", "300W · 16-pin 12V-2x6"),
+            ("Form Factor", "2.5-slot consumer card"),
+            ("Local LLM Fit", "Fast 14B–24B Q4_K_M / 32B FP4 at 896 GB/s"),
+        ],
+        "summary": "Brings near-RTX-3090 memory bandwidth (896 GB/s GDDR7) and Blackwell FP4 support into a 16GB card, delivering very fast token generation on 14B–24B models.",
+    },
+    "nvidia-rtx-5090-32gb": {
+        "bandwidth_gbs": 1792,
+        "short_note": "1,792 GB/s GDDR7 (512-bit) · 32GB Blackwell sm_120 (FP4) · 575W (12V-2x6)",
+        "specs": [
+            ("VRAM & Bus", "32 GB GDDR7 (512-bit)"),
+            ("Memory Bandwidth", "1,792 GB/s (1.79 TB/s)"),
+            ("Architecture", "Blackwell GB202 (CUDA sm_120 · FP4/FP8)"),
+            ("TDP & Power", "575W · 16-pin 12V-2x6 connector"),
+            ("Form Factor", "2–3.5 slot consumer flagship"),
+            ("Local LLM Fit", "32B Q6_K / 70B FP4 on a single GPU at 1.79 TB/s"),
+        ],
+        "summary": "Breaks the 24GB consumer VRAM ceiling with 32GB of 512-bit GDDR7 at 1,792 GB/s and native Blackwell FP4 compute—nearly 2x the memory bandwidth of an RTX 3090.",
+    },
+    "ddr5-sodimm-32gb-64gb": {
+        "short_note": "262-pin DDR5 Laptop / Mini-PC SODIMM · Fits Ryzen 7040/8840/AI Mini-PCs & Core Ultra",
+        "specs": [
+            ("Form Factor", "262-pin DDR5 SO-DIMM (4800–5600 MT/s)"),
+            ("Typical Targets", "Minisforum, Beelink SER7/SER8/SER9, Framework, ThinkPad"),
+            ("Max Node Capacity", "Up to 96GB (2x48GB) or 128GB (2x64GB)"),
+            ("iGPU / APU Tip", "Matched dual-channel DDR5-5600 maximizes Radeon 780M/890M bandwidth"),
+        ],
+        "summary": "262-pin DDR5 SO-DIMM modules for upgrading modern Ryzen and Intel Core Ultra Mini-PCs and workstations to 64GB–128GB for Proxmox VMs and iGPU/CPU MoE offloading.",
     },
 
     # --- Storage ---
