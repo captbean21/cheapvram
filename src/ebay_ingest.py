@@ -73,6 +73,20 @@ def init_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE listings ADD COLUMN stick_gb REAL DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS daily_snapshots (
+            day_utc TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            region TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            min_shipped REAL NOT NULL,
+            median_shipped REAL NOT NULL,
+            min_unit REAL NOT NULL,
+            median_unit REAL NOT NULL,
+            listing_count INTEGER NOT NULL,
+            PRIMARY KEY (day_utc, slug, region)
+        )
+    """)
     conn.commit()
 
 

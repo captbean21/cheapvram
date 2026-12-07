@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import statistics
 import sys
 from pathlib import Path
 
@@ -259,6 +260,55 @@ def export_listings_json(medians: dict[tuple[str, str], float]) -> int:
     return len(out)
 
 
+def record_daily_snapshot() -> int:
+    """Persist daily min/median price history per (slug, region) for trend charts."""
+    if not DB_PATH.exists():
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    init_db(conn)
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    day_utc = now_dt.strftime("%Y-%m-%d")
+    cutoff_24h = (now_dt - dt.timedelta(hours=24)).isoformat()
+
+    rows = conn.execute(
+        "SELECT slug, region, currency, shipped_total, unit_amount "
+        "FROM listings WHERE audited = 1 AND is_trap = 0 AND last_seen >= ?",
+        (cutoff_24h,),
+    ).fetchall()
+
+    buckets: dict[tuple[str, str, str], list[tuple[float, float]]] = {}
+    for slug, region, cur, total, u_amt in rows:
+        tot = float(total)
+        amt = max(float(u_amt or 1.0), 0.01)
+        buckets.setdefault((slug, region, cur), []).append((tot, tot / amt))
+
+    saved = 0
+    for (slug, region, cur), vals in buckets.items():
+        totals = [v[0] for v in vals]
+        units = [v[1] for v in vals]
+        conn.execute(
+            """INSERT OR REPLACE INTO daily_snapshots (
+                day_utc, slug, region, currency,
+                min_shipped, median_shipped, min_unit, median_unit, listing_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                day_utc,
+                slug,
+                region,
+                cur,
+                round(min(totals), 2),
+                round(statistics.median(totals), 2),
+                round(min(units), 2),
+                round(statistics.median(units), 2),
+                len(vals),
+            ),
+        )
+        saved += 1
+    conn.commit()
+    conn.close()
+    return saved
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-check", action="store_true", help="Verify config and exit cleanly without API calls")
@@ -302,8 +352,9 @@ def main() -> None:
     else:
         audited = deterministic_audit(medians)
 
+    snaps = record_daily_snapshot()
     exported = export_listings_json(medians)
-    print(f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): {new_items} new | {audited} audited | {exported} exported")
+    print(f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): {new_items} new | {audited} audited | {snaps} snapshots | {exported} exported")
 
     build_site_main()
     deploy_main()
