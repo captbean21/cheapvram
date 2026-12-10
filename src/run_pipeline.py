@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from build_site import main as build_site_main
-from config_targets import SLUG_SPECS
+from config_targets import SLUG_SPECS, TARGETS
 from deploy_cf_pages import load_env, main as deploy_main
 from ebay_ingest import DB_PATH, NODE_TRAP_REGEX, TRAP_REGEX, compute_30d_medians, ingest_once, init_db
 from llm_auditor import audit_pending
@@ -26,6 +26,40 @@ from llm_auditor import audit_pending
 ROOT = Path(__file__).resolve().parent.parent
 LISTINGS_JSON = ROOT / "data" / "listings.json"
 DEFAULT_ENV = Path(os.environ.get("CHEAPVRAM_ENV", "/etc/cheapvram/cheapvram.env"))
+BASE_UNIT_BY_QUERY = {t["query"]: float(t["unit_amount"] or 1.0) for t in TARGETS}
+
+STORAGE_UNCONDITIONAL_TRAP = re.compile(
+    r"\b(ohne\s+festplatte|ohne\s+hdd|ohne\s+ssd|without\s+(?:drive|hdd|ssd)|caddy\s+only|tray\s+only)\b",
+    re.I,
+)
+STORAGE_ACCESSORY_PHRASE = re.compile(
+    r"\b(adapter\s+rahmen|rahmen\s+caddy|caddy\s+tray|hdd\s+einschub|festplattenrahmen|wechselrahmen)\b",
+    re.I,
+)
+STORAGE_CAP = re.compile(r"\b\d+(?:\.\d+)?\s*(?:TB|GB|MB)\b", re.I)
+STORAGE_CADDY = re.compile(r"\b(caddy|tray|rahmen|einschub)\b", re.I)
+STORAGE_INCLUDED_PREFIX = re.compile(r"\b(?:with|w/|incl\.?|inkl\.?|mit)\s+(?:hdd\s+|ssd\s+|drive\s+)?$", re.I)
+
+RAM_SLASH_VARIANT = re.compile(
+    r"(?<![xX×\d])\b(?:4|8|16|32|64|128)\s*/\s*(?:8|16|32|64|128|256)(?:\s*/\s*(?:16|32|64|128|256))*\s*GB\b",
+    re.I,
+)
+RAM_SPACE_VARIANT = re.compile(
+    r"(?<![xX×\d])\b(?:4|8|16|32|64)\s+(?:8|16|32|64|128)\s+(?:16|32|64|128|256)\s*GB\b",
+    re.I,
+)
+RAM_LIST_VARIANT = re.compile(
+    r"\b(?:4|8|16|32|64)\s*GB[\s,/]+(?:8|16|32|64|128)\s*GB[\s,/]+(?:16|32|64|128|256)\s*GB\b",
+    re.I,
+)
+RAM_EXPLICIT_TOTAL = re.compile(
+    r"\b(?:insg\.?|insgesamt|gesamt|total)\s*[:=]?\s*(4|8|16|32|64|128|256|512)\s*GB\b",
+    re.I,
+)
+
+
+def _has_mult_prefix(title: str, start: int) -> bool:
+    return bool(re.search(r"\d\s*[xX×]\s*$", title[:start]))
 
 
 def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None = None) -> int:
@@ -35,18 +69,18 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
     rows = conn.execute(
-        "SELECT item_id, tab, subcat, region, slug, title, shipped_total, unit_amount, condition, is_trap "
+        "SELECT item_id, tab, subcat, region, slug, query, title, shipped_total, unit_amount, condition, is_trap "
         "FROM listings WHERE audited = 0"
     ).fetchall()
 
     updated = 0
-    for item_id, tab, subcat, region, slug, title, total, unit_amt, condition, pre_trap in rows:
+    for item_id, tab, subcat, region, slug, query, title, total, unit_amt, condition, pre_trap in rows:
         is_trap = 1 if (
             pre_trap
             or TRAP_REGEX.search(title)
             or (tab == "nodes" and NODE_TRAP_REGEX.search(title))
         ) else 0
-        amt = float(unit_amt or 1.0)
+        amt = BASE_UNIT_BY_QUERY.get(query, float(unit_amt or 1.0))
         stick_gb = 0.0
         badges: list[str] = []
         has_psu = 0
@@ -82,13 +116,30 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
             if "ecc" in subcat and re.search(r"\bnon[- ]?ecc\b", title, re.I):
                 is_trap = 1
                 badges.append("TRAP: Non-ECC")
+            m_sl = RAM_SLASH_VARIANT.search(title)
+            m_sp = RAM_SPACE_VARIANT.search(title)
+            m_ls = RAM_LIST_VARIANT.search(title)
+            if (
+                (m_sl and not _has_mult_prefix(title, m_sl.start()))
+                or (m_sp and not _has_mult_prefix(title, m_sp.start()))
+                or m_ls
+            ):
+                is_trap = 1
+                badges.insert(0, "TRAP: Multi-Variant")
+
+            m_exp = RAM_EXPLICIT_TOTAL.search(title)
             m_kit = re.search(
                 r"\b(\d{1,2})\s*[xX×]\s*(?:[A-Za-z0-9+-]+\s+){0,2}?(4|8|16|32|64|128|256)\s*GB\b",
                 title,
                 re.I,
             )
             m_tot = re.search(r"\b(2|4|8|16|32|64|128|256|512)\s*GB\b", title, re.I)
-            if m_kit:
+            if m_exp:
+                amt = float(m_exp.group(1))
+                stick_gb = float(m_kit.group(2)) if m_kit else amt
+                if not is_trap:
+                    badges.append(f"{int(amt)}GB Total")
+            elif m_kit:
                 stick_gb = float(m_kit.group(2))
                 amt = float(int(m_kit.group(1)) * int(m_kit.group(2)))
                 if m_tot and int(m_tot.group(1)) != int(amt) and int(m_tot.group(1)) != int(m_kit.group(2)):
@@ -124,6 +175,15 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
                 badges.append("ECC UDIMM")
                 has_ecc = 1
         elif tab == "storage":
+            m_acc = STORAGE_ACCESSORY_PHRASE.search(title)
+            m_cad = STORAGE_CADDY.search(title)
+            if (
+                STORAGE_UNCONDITIONAL_TRAP.search(title)
+                or (m_acc and not STORAGE_INCLUDED_PREFIX.search(title[:m_acc.start()]))
+                or (not STORAGE_CAP.search(title) and m_cad and not STORAGE_INCLUDED_PREFIX.search(title[:m_cad.start()]))
+            ):
+                is_trap = 1
+                badges.insert(0, "TRAP: Drive Caddy/Accessory")
             m_tb = re.search(r"\b(\d+(?:\.\d+)?)\s*TB\b", title, re.I)
             m_gb = re.search(r"\b(\d{3,4})\s*GB\b", title, re.I)
             if m_tb:
