@@ -24,12 +24,14 @@ EPN_CAMPID = os.environ.get("EPN_CAMPID", "").strip()
 EBAY_DOMAINS = {
     "US": ("https://www.ebay.com/sch/i.html", "5338-US", "$"),
     "AU": ("https://www.ebay.com.au/sch/i.html", "5338-AU", "A$"),
+    "DE": ("https://www.ebay.de/sch/i.html", "5338-DE", "€"),
     "UK": ("https://www.ebay.co.uk/sch/i.html", "5338-UK", "£"),
 }
 
 REGION_LABELS = {
     "US": "🇺🇸 United States (ebay.com · USD)",
     "AU": "🇦🇺 Australia (ebay.com.au · AUD)",
+    "DE": "🇩🇪 Germany (ebay.de · EUR)",
     "UK": "🇬🇧 United Kingdom (ebay.co.uk · GBP)",
 }
 
@@ -501,6 +503,8 @@ footer {
 .prose { max-width: 820px; line-height: 1.65; }
 .prose h2 { margin-top: 24px; font-size: 18px; }
 @media (max-width: 720px) {
+  .region-group { flex-wrap: wrap; }
+  .region-btn { padding: 6px 8px; font-size: 12px; }
   .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; border-bottom: 0; overflow-x: visible; }
   .tab-btn { border-bottom: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; text-align: left; white-space: normal; }
   .tab-btn .metric-pill { display: block; margin-left: 0; margin-top: 2px; }
@@ -545,8 +549,9 @@ def make_ebay_url(item: dict) -> str:
     }
     if EPN_CAMPID:
         params["mkcid"] = "1"
-        params["mkrid"] = {"US": "711-53200-19255-0", "AU": "705-53470-19255-0", "UK": "710-53481-19255-0"}.get(region, "711-53200-19255-0")
+        params["mkrid"] = {"US": "711-53200-19255-0", "AU": "705-53470-19255-0", "UK": "710-53481-19255-0", "DE": "707-53477-19255-0"}.get(region, "711-53200-19255-0")
         params["campid"] = EPN_CAMPID
+        params["customid"] = f"cv-{region.lower()}-{item.get('tab', 'x')}-{item.get('slug', 'x')}"[:250]
         params["toolid"] = "10001"
     return f"{base}?{urllib.parse.urlencode(params)}"
 
@@ -617,6 +622,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
           <button class="region-btn active" data-region="ALL">🌍 All</button>
           <button class="region-btn" data-region="US">🇺🇸 US</button>
           <button class="region-btn" data-region="AU">🇦🇺 AU</button>
+          <button class="region-btn" data-region="DE">🇩🇪 DE</button>
           <button class="region-btn" data-region="UK">🇬🇧 UK</button>
         </div>
         <button id="theme-toggle" class="theme-btn" title="Switch Day / Dark mode">🌙 Dark</button>
@@ -699,7 +705,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     </section>
 
     <footer>
-      <div>CheapVRAM · Fast static HTML hardware index · Zero popups, zero tracking bloat.</div>
+      <div>CheapVRAM · Fast static HTML hardware index · 30d medians reflect observed eBay asking prices across <em>n</em> unique listings; domestic shipping uses representative metro postal codes.</div>
       <div>
         <a href="/about/">Methodology &amp; Compatibility Notes</a> ·
         <a href="/privacy/">Privacy &amp; Affiliate Disclosure</a> ·
@@ -750,6 +756,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     if (saved) return saved;
     const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || "").toLowerCase();
     if (tz.startsWith("australia/")) return "AU";
+    if (tz === "europe/berlin" || tz === "europe/vienna" || tz === "europe/zurich") return "DE";
     if (tz === "europe/london") return "UK";
     return "US";
   }}
@@ -778,7 +785,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     if (!sp || ![...sp.keys()].length) return;
     state.urlTouched = true;
     const r = (sp.get("region") || "").toUpperCase();
-    if (["ALL","US","AU","UK"].includes(r)) state.region = r;
+    if (["ALL","US","AU","DE","UK"].includes(r)) state.region = r;
     const t = (sp.get("tab") || "").toLowerCase();
     if (TAB_CONFIG[t]) state.tab = t;
     if (sp.has("min")) state.minAmount = sp.get("min");
@@ -857,7 +864,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     const targetVal = `${{state.sortBy}}:${{state.sortAsc ? "1" : "0"}}`;
     sortEl.innerHTML = opts.map(([v, lbl]) => `<option value="${{v}}" ${{v === targetVal ? "selected" : ""}}>${{esc(lbl)}}</option>`).join("");
 
-    const sym = state.region === "AU" ? "A$" : (state.region === "UK" ? "£" : "$");
+    const sym = state.region === "AU" ? "A$" : (state.region === "UK" ? "£" : (state.region === "DE" ? "€" : "$"));
     const maxEl = document.getElementById("max-price-select");
     const budgets = [
       ["0", "Max Price: Any"],
@@ -931,7 +938,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     const minAmt = parseFloat(state.minAmount || "0");
     const stickMin = parseFloat(state.stickMin || "0");
     const maxBudget = parseFloat(state.maxPrice || "0");
-    const fx = {{ USD: 1.0, GBP: 1.27, AUD: 0.65 }};
+    const fx = {{ USD: 1.0, GBP: 1.27, AUD: 0.65, EUR: 1.08 }};
     const unitVal = it => state.incShip ? it.unit_shipped : it.unit_base;
     const priceVal = it => state.incShip ? it.shipped_total : it.price;
     const norm = (val, cur) => state.region === "ALL" ? val * (fx[cur] || 1.0) : val;
@@ -1002,12 +1009,16 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     tbody.innerHTML = list.map(it => {{
       const u = unitVal(it).toFixed(2);
       const p = priceVal(it).toFixed(2);
-      const shipNote = state.incShip
-        ? (it.shipping > 0 ? `(incl. ${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship)` : `(free ship)`)
-        : (it.shipping > 0 ? `+${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship` : `free ship`);
+      const shipKnown = it.shipping_known !== 0;
+      const shipNote = !shipKnown
+        ? (state.incShip ? `(+ ship TBD)` : `ship TBD`)
+        : (state.incShip
+          ? (it.shipping > 0 ? `(incl. ${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship)` : `(free ship)`)
+          : (it.shipping > 0 ? `+${{it.currency_symbol}}${{it.shipping.toFixed(0)}} ship` : `free ship`));
+      const nTag = it.median_n > 0 ? ` (n=${{it.median_n}})` : ``;
       const medBadge = it.pct_below_median >= 5 && !it.is_trap
-        ? `<span class="deal-good">-${{it.pct_below_median.toFixed(0)}}% vs med</span>`
-        : `<span class="mono" style="color:var(--muted);">${{it.currency_symbol}}${{it.median_30d.toFixed(0)}} med</span>`;
+        ? `<span class="deal-good">-${{it.pct_below_median.toFixed(0)}}% vs ask${{nTag}}</span>`
+        : `<span class="mono" style="color:var(--muted);">${{it.currency_symbol}}${{it.median_30d.toFixed(0)}} ask med${{nTag}}</span>`;
       const badges = (it.badges || []).map(b => `<span class="badge ${{badgeClass(b)}}">${{esc(b)}}</span>`).join("");
 
       let specCell = it.tab === "nodes" ? "1 Node" : esc(`${{it.unit_amount}} ${{it.unit_label}}`);
@@ -1169,7 +1180,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
     for x in clean:
         by_reg.setdefault(x.get("region", "US"), []).append(x)
 
-    schema_group = by_reg.get("US") or by_reg.get("UK") or by_reg.get("AU") or clean
+    schema_group = by_reg.get("US") or by_reg.get("DE") or by_reg.get("UK") or by_reg.get("AU") or clean
     low_price = min(x["shipped_total"] for x in schema_group)
     high_price = max(x["shipped_total"] for x in schema_group)
     schema_currency = schema_group[0]["currency"]
@@ -1197,7 +1208,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
         specs_html = f'<div class="spec-grid">{kv_items}</div>'
 
     region_sections = []
-    for reg in ("US", "AU", "UK"):
+    for reg in ("US", "AU", "DE", "UK"):
         r_items = sorted(by_reg.get(reg, []), key=lambda x: x["unit_shipped"])
         if not r_items:
             continue
@@ -1309,6 +1320,7 @@ def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: 
           <td class="mono">{html.escape(bw_str)}</td>
           <td class="mono">{html.escape(low_str("US"))}</td>
           <td class="mono">{html.escape(low_str("AU"))}</td>
+          <td class="mono">{html.escape(low_str("DE"))}</td>
           <td class="mono">{html.escape(low_str("UK"))}</td>
           <td><a class="buy-btn" href="/guides/{html.escape(slug)}/">Guide →</a></td>
         </tr>""")
@@ -1372,7 +1384,7 @@ def build_comparison_page(comp: dict, by_slug: dict[str, list[dict]], built_ts: 
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Hardware &amp; Spec Notes</th><th>Bandwidth</th><th>US Low</th><th>AU Low</th><th>UK Low</th><th>Details</th></tr></thead>
+        <thead><tr><th>Hardware &amp; Spec Notes</th><th>Bandwidth</th><th>US Low</th><th>AU Low</th><th>DE Low</th><th>UK Low</th><th>Details</th></tr></thead>
         <tbody>{"".join(rows_html)}</tbody>
       </table>
     </div>
@@ -1404,7 +1416,7 @@ def build_static_info_pages() -> None:
     <p>Buying used GPUs, ECC server RAM, enterprise SAS/NVMe storage, and 1L Mini-PCs on eBay is full of traps: heatsink-only GPU shells, SXM2 mezzanine cards mixed into PCIe searches, single-stick listings disguised as kits, Registered RDIMMs that refuse to boot in Xeon-E / Ryzen Unbuffered boards, and 12Gb/s SAS or 520-byte NetApp drives sold to buyers without an HBA.</p>
     <h2>What CheapVRAM v1.1 Does Differently</h2>
     <ul>
-      <li><strong>True Shipped $/Unit &amp; GPU Bandwidth Math:</strong> Every GPU (`$/GB VRAM` + `GB/s` memory bandwidth), memory kit (`$/GB` + per-stick density), and drive (`$/TB`) includes shipping by default across US, AU, and UK marketplaces.</li>
+      <li><strong>True Shipped $/Unit &amp; GPU Bandwidth Math:</strong> Every GPU (`$/GB VRAM` + `GB/s` memory bandwidth), memory kit (`$/GB` + per-stick density), and drive (`$/TB`) includes shipping by default across US, AU, DE, and UK marketplaces.</li>
       <li><strong>Dual-Sort Floor + Freshness Window:</strong> Alternates lowest-price sweeps (`limit=100` with category &amp; price-floor guards) and newly-listed sweeps every hour, while automatically expiring stale/sold listings within hours.</li>
       <li><strong>Pre-Filtered Trap Removal:</strong> "For parts / not working" conditions, adapter/cable accessories, heatsink-only shells, drive trays, `<70%` SMART health drives, and `<30%` price anomalies are flagged automatically via deterministic rules.</li>
       <li><strong>Shareable Deep Links &amp; Zero Bloat:</strong> Pure static HTML, URL-synced filters (`🔗 Copy Link`), no popups, no ad networks.</li>
@@ -1428,7 +1440,7 @@ def build_static_info_pages() -> None:
 <body>
   <div class="wrap prose">
     <h1>Privacy &amp; Affiliate Disclosure</h1>
-    <p><strong>eBay Partner Network Disclosure:</strong> CheapVRAM participates in the eBay Partner Network, an affiliate program designed to provide a means for sites to earn fees by linking to eBay.com, eBay.com.au, eBay.co.uk, and affiliated sites. When you click on links to various merchants on this site and make a purchase, this can result in this site earning a commission at no additional cost to you.</p>
+    <p><strong>eBay Partner Network Disclosure:</strong> CheapVRAM participates in the eBay Partner Network, an affiliate program designed to provide a means for sites to earn fees by linking to eBay.com, eBay.com.au, eBay.de, eBay.co.uk, and affiliated sites. When you click on links to various merchants on this site and make a purchase, this can result in this site earning a commission at no additional cost to you.</p>
     <p><strong>Privacy &amp; Cookies:</strong> CheapVRAM itself stores only your selected marketplace region and theme preference in your browser's local storage and runs zero third-party ad trackers. When clicking outbound links to eBay, eBay may set standard affiliate attribution cookies in accordance with eBay's Privacy Notice.</p>
     <p><a href="/">← Return to CheapVRAM</a></p>
   </div>

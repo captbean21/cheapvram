@@ -22,13 +22,19 @@ from config_targets import MARKETPLACES, TARGETS
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "data" / "cheapvram.db"
 
+DAILY_API_QUOTA_LIMIT = 4800
+REGION_INTERVAL_HOURS = {"US": 1, "AU": 2, "UK": 3, "DE": 3}
+ZIP_MAP = {"US": "10001", "AU": "2000", "UK": "SW1A1AA", "DE": "10115"}
+
 TRAP_REGEX = re.compile(
     r"\b(for parts|not working|broken|defective|faulty|spares|repair|as-is|as is|untested|"
     r"no post|no display|artifact|code 43|no gpu|no core|no vram|heatsink only|cooler only|"
     r"shroud only|fan only|bracket only|cable only|caddy only|tray only|empty box|box only|"
     r"fan shell|radiator|heat dissipation|modification fan|cooling fan|blower fan|replacement fan|"
     r"cooling shroud|gpu fan|water ?block|backplate|thermal pad|power cable|adapter cable|"
-    r"bios locked|mdm locked|computrace|password locked)\b",
+    r"bios locked|mdm locked|computrace|password locked|"
+    r"defekt|bastler|bastlerware|ersatzteil|ersatzteile|nur ovp|ovp only|leerkarton|"
+    r"ungetestet|ohne funktion|nicht funktionsfähig|gpu-kabel|adapterkabel)\b",
     re.IGNORECASE,
 )
 
@@ -66,13 +72,25 @@ def init_db(conn: sqlite3.Connection) -> None:
             ai_note TEXT DEFAULT '',
             has_psu INTEGER DEFAULT 0,
             has_ecc INTEGER DEFAULT 0,
-            stick_gb REAL DEFAULT 0
+            stick_gb REAL DEFAULT 0,
+            shipping_known INTEGER DEFAULT 0
         )
     """)
     try:
         conn.execute("ALTER TABLE listings ADD COLUMN stick_gb REAL DEFAULT 0")
     except sqlite3.OperationalError:
         pass
+    try:
+        conn.execute("ALTER TABLE listings ADD COLUMN shipping_known INTEGER DEFAULT 0")
+        conn.execute("UPDATE listings SET shipping_known = 1 WHERE shipping > 0 AND shipping_known = 0")
+    except sqlite3.OperationalError:
+        pass
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS api_quota (
+            day_utc TEXT PRIMARY KEY,
+            calls INTEGER NOT NULL
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS daily_snapshots (
             day_utc TEXT NOT NULL,
@@ -88,6 +106,28 @@ def init_db(conn: sqlite3.Connection) -> None:
         )
     """)
     conn.commit()
+
+
+def reserve_api_call(conn: sqlite3.Connection, daily_limit: int = DAILY_API_QUOTA_LIMIT) -> bool:
+    """Atomically reserve 1 eBay API call for today (UTC). Fails closed on DB/quota errors."""
+    day_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR IGNORE INTO api_quota (day_utc, calls) VALUES (?, 0)", (day_utc,))
+        cur = conn.execute(
+            "UPDATE api_quota SET calls = calls + 1 WHERE day_utc = ? AND calls < ?",
+            (day_utc, daily_limit),
+        )
+        ok = cur.rowcount == 1
+        conn.commit()
+        return ok
+    except sqlite3.Error as e:
+        print(f"[ERROR] Quota guard failed closed: {e}")
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return False
 
 
 def get_ebay_oauth_token(client_id: str, client_secret: str) -> str:
@@ -119,7 +159,14 @@ def search_browse_api(
     min_price: float = 0,
     category_ids: str = "",
     sort: str = "newlyListed",
-) -> list[dict]:
+    conn: sqlite3.Connection | None = None,
+    ref_id: str = "cheapvram",
+    zip_code: str = "",
+    daily_limit: int = DAILY_API_QUOTA_LIMIT,
+) -> list[dict] | None:
+    if conn is not None and not reserve_api_call(conn, daily_limit):
+        print(f"[WARN] Daily API quota limit reached ({daily_limit}), stopping ingest.")
+        return None
     flt = f"buyingOptions:{{FIXED_PRICE}},itemLocationCountry:{country_code}"
     if min_price > 0:
         flt += f",price:[{max(1, int(round(min_price)))}..]"
@@ -137,8 +184,13 @@ def search_browse_api(
         "Authorization": f"Bearer {token}",
         "X-EBAY-C-MARKETPLACE-ID": marketplace_id,
     }
+    loc = f"country={country_code},zip={zip_code}" if zip_code else f"country={country_code}"
+    ctx_parts = [f"contextualLocation={urllib.parse.quote(loc, safe='')}"]
     if campid:
-        headers["X-EBAY-C-ENDUSERCTX"] = f"affiliateCampaignId={campid},affiliateReferenceId=cheapvram"
+        safe_ref = urllib.parse.quote((ref_id or "cheapvram")[:250], safe="-_")
+        ctx_parts.insert(0, f"affiliateReferenceId={safe_ref}")
+        ctx_parts.insert(0, f"affiliateCampaignId={campid}")
+    headers["X-EBAY-C-ENDUSERCTX"] = ",".join(ctx_parts)
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
@@ -148,21 +200,37 @@ def search_browse_api(
         return []
 
 
-def compute_30d_medians(conn: sqlite3.Connection) -> dict[tuple[str, str], float]:
-    """Returns 30-day median PER-UNIT shipped price keyed by (slug, region)."""
+def compute_30d_medians(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[float, int]]:
+    """Returns 30-day (median_unit_shipped, sample_n) keyed by (slug, region)."""
     cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat()
     rows = conn.execute(
-        "SELECT slug, region, shipped_total, unit_amount FROM listings WHERE is_trap = 0 AND last_seen >= ?",
+        "SELECT slug, region, shipped_total, unit_amount, shipping_known "
+        "FROM listings WHERE is_trap = 0 AND last_seen >= ?",
         (cutoff,),
     ).fetchall()
-    buckets: dict[tuple[str, str], list[float]] = {}
-    for slug, region, total, u_amt in rows:
+    known_buckets: dict[tuple[str, str], list[float]] = {}
+    all_buckets: dict[tuple[str, str], list[float]] = {}
+    for slug, region, total, u_amt, ship_known in rows:
         amt = max(float(u_amt or 1.0), 0.01)
-        buckets.setdefault((slug, region), []).append(float(total) / amt)
-    return {k: round(statistics.median(v), 4) for k, v in buckets.items() if v}
+        val = float(total) / amt
+        key = (slug, region)
+        all_buckets.setdefault(key, []).append(val)
+        if ship_known:
+            known_buckets.setdefault(key, []).append(val)
+    out: dict[tuple[str, str], tuple[float, int]] = {}
+    for key, all_vals in all_buckets.items():
+        vals = known_buckets.get(key) or all_vals
+        out[key] = (round(statistics.median(vals), 4), len(vals))
+    return out
 
 
-def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str = "auto") -> int:
+def ingest_once(
+    client_id: str,
+    client_secret: str,
+    campid: str,
+    sort_mode: str = "auto",
+    regions_filter: set[str] | None = None,
+) -> int:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
@@ -170,23 +238,36 @@ def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str 
     token = get_ebay_oauth_token(client_id, client_secret)
     now_dt = dt.datetime.now(dt.timezone.utc)
     now = now_dt.isoformat()
-    if sort_mode == "auto":
-        effective_sort = "price" if (now_dt.hour % 2 == 0) else "newlyListed"
-    else:
-        effective_sort = sort_mode
     new_count = 0
 
-    domain_map = {"US": "ebay.com/", "AU": "ebay.com.au/", "UK": "ebay.co.uk/"}
-    country_map = {"US": "US", "AU": "AU", "UK": "GB"}
-    fx_floor_scale = {"USD": 1.0, "GBP": 0.75, "AUD": 1.35}
+    domain_map = {"US": "ebay.com/", "AU": "ebay.com.au/", "UK": "ebay.co.uk/", "DE": "ebay.de/"}
+    country_map = {"US": "US", "AU": "AU", "UK": "GB", "DE": "DE"}
+    fx_floor_scale = {"USD": 1.0, "GBP": 0.75, "AUD": 1.35, "EUR": 0.90}
 
+    quota_hit = False
+    ran_sorts: list[str] = []
     for region, mkt_id, expected_cur in MARKETPLACES:
+        interval = REGION_INTERVAL_HOURS.get(region, 1)
+        if regions_filter is not None:
+            if region not in regions_filter:
+                continue
+        elif now_dt.hour % interval != 0:
+            continue
+
+        if sort_mode == "auto":
+            reg_sort = "price" if ((now_dt.hour // interval) % 2 == 0) else "newlyListed"
+        else:
+            reg_sort = sort_mode
+        ran_sorts.append(f"{region}:{reg_sort}")
+
         cc = country_map[region]
         req_dom = domain_map[region]
         cur_scale = fx_floor_scale.get(expected_cur, 1.0)
+        zip_code = ZIP_MAP.get(region, "")
         for tgt in TARGETS:
             base_min = float(tgt.get("min_price", 0))
             scaled_min = base_min * cur_scale if base_min > 0 else 0.0
+            ref_id = f"cv-{region.lower()}-{tgt['tab']}-{tgt['slug']}"[:250]
             items = search_browse_api(
                 token,
                 mkt_id,
@@ -196,8 +277,14 @@ def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str 
                 limit=100,
                 min_price=scaled_min,
                 category_ids=str(tgt.get("category_ids", "")),
-                sort=effective_sort,
+                sort=reg_sort,
+                conn=conn,
+                ref_id=ref_id,
+                zip_code=zip_code,
             )
+            if items is None:
+                quota_hit = True
+                break
             for it in items:
                 item_id = it.get("itemId")
                 title = (it.get("title") or "").strip()
@@ -211,9 +298,11 @@ def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str 
                     continue
 
                 ship = 0.0
+                ship_known = 0
                 ship_opts = it.get("shippingOptions") or []
-                if ship_opts and ship_opts[0].get("shippingCost", {}).get("value"):
+                if ship_opts and ship_opts[0].get("shippingCost", {}).get("value") is not None:
                     ship = float(ship_opts[0]["shippingCost"]["value"])
+                    ship_known = 1
 
                 total = round(price + ship, 2)
                 cond = it.get("condition") or "Used"
@@ -230,28 +319,31 @@ def ingest_once(client_id: str, client_secret: str, campid: str, sort_mode: str 
                 exists = conn.execute("SELECT 1 FROM listings WHERE item_id = ?", (item_id,)).fetchone()
                 if exists:
                     conn.execute(
-                        "UPDATE listings SET price=?, shipping=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=? WHERE item_id=?",
-                        (price, ship, total, cond, now, aff_url, item_id),
+                        "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=? WHERE item_id=?",
+                        (price, ship, ship_known, total, cond, now, aff_url, item_id),
                     )
                 else:
                     conn.execute(
                         """INSERT INTO listings (
                             item_id, tab, subcat, region, currency, model, slug, title,
-                            price, shipping, shipped_total, unit_amount, unit_label,
+                            price, shipping, shipping_known, shipped_total, unit_amount, unit_label,
                             condition, affiliate_url, query, first_seen, last_seen,
                             audited, is_trap
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             item_id, tgt["tab"], tgt["subcat"], region, cur,
                             tgt["model"], tgt["slug"], title,
-                            price, ship, total, unit_amt, tgt["unit_label"],
+                            price, ship, ship_known, total, unit_amt, tgt["unit_label"],
                             cond, aff_url, tgt["query"], now, now,
                             0, pre_trap,
                         ),
                     )
                     new_count += 1
+            conn.commit()
             time.sleep(0.25)
+        if quota_hit:
+            break
     conn.commit()
     conn.close()
-    print(f"Ingest ({effective_sort}, limit=100): {new_count} new listings")
+    print(f"Ingest ({', '.join(ran_sorts) or 'none'}, limit=100): {new_count} new listings")
     return new_count

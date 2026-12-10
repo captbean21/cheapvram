@@ -28,7 +28,7 @@ LISTINGS_JSON = ROOT / "data" / "listings.json"
 DEFAULT_ENV = Path(os.environ.get("CHEAPVRAM_ENV", "/etc/cheapvram/cheapvram.env"))
 
 
-def deterministic_audit(medians: dict[tuple[str, str], float] | None = None) -> int:
+def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None = None) -> int:
     """Pure-Python spec & trap parser (zero GenAI calls, EPN-compliant)."""
     if not DB_PATH.exists():
         return 0
@@ -161,7 +161,7 @@ def deterministic_audit(medians: dict[tuple[str, str], float] | None = None) -> 
                 badges.append("ECC Support")
 
         note = SLUG_SPECS.get(slug, {}).get("short_note", f"Spec-checked ({subcat}).")
-        unit_med = (medians or {}).get((slug, region), 0.0)
+        unit_med, _ = (medians or {}).get((slug, region), (0.0, 0))
         unit_price = float(total) / max(amt, 0.01)
         if unit_med > 0 and unit_price < 0.30 * unit_med:
             is_trap = 1
@@ -179,28 +179,30 @@ def deterministic_audit(medians: dict[tuple[str, str], float] | None = None) -> 
     return updated
 
 
-def export_listings_json(medians: dict[tuple[str, str], float]) -> int:
+def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> int:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
     now_dt = dt.datetime.now(dt.timezone.utc)
     cutoff_6h = (now_dt - dt.timedelta(hours=6)).isoformat()
+    cutoff_12h = (now_dt - dt.timedelta(hours=12)).isoformat()
     cutoff_24h = (now_dt - dt.timedelta(hours=24)).isoformat()
     cutoff_7d = (now_dt - dt.timedelta(days=7)).isoformat()
 
     cols = (
         "SELECT item_id, tab, region, currency, model, slug, title, price, shipping, "
         "unit_amount, unit_label, subcat, condition, badges_json, is_trap, ai_note, "
-        "affiliate_url, query, has_psu, has_ecc, stick_gb "
+        "affiliate_url, query, has_psu, has_ecc, stick_gb, shipping_known "
     )
 
     rows = []
     buckets = conn.execute("SELECT DISTINCT query, region FROM listings WHERE audited = 1").fetchall()
     for query, region in buckets:
+        primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
         b_rows = conn.execute(
             cols
             + "FROM listings WHERE audited = 1 AND is_trap = 0 AND query = ? AND region = ? AND last_seen >= ? "
             + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
-            (query, region, cutoff_6h),
+            (query, region, primary_cutoff),
         ).fetchall()
         if len(b_rows) < 2:
             b_rows = conn.execute(
@@ -227,10 +229,10 @@ def export_listings_json(medians: dict[tuple[str, str], float]) -> int:
     for r in rows:
         (
             item_id, tab, region, cur, model, slug, title, price, ship,
-            u_amt, u_lbl, subcat, cond, b_json, is_trap, note, aff_url, query, psu, ecc, stick_gb
+            u_amt, u_lbl, subcat, cond, b_json, is_trap, note, aff_url, query, psu, ecc, stick_gb, ship_known
         ) = r
         amt_safe = max(float(u_amt or 1.0), 0.01)
-        unit_med = medians.get((slug, region), (float(price) + float(ship)) / amt_safe)
+        unit_med, sample_n = medians.get((slug, region), ((float(price) + float(ship)) / amt_safe, 0))
         spec_info = SLUG_SPECS.get(slug, {})
         out.append({
             "id": item_id,
@@ -242,7 +244,9 @@ def export_listings_json(medians: dict[tuple[str, str], float]) -> int:
             "title": title,
             "price": price,
             "shipping": ship,
+            "shipping_known": int(ship_known or 0),
             "median_30d": round(unit_med * amt_safe, 2),
+            "median_n": int(sample_n),
             "unit_amount": u_amt,
             "unit_label": u_lbl,
             "stick_gb": float(stick_gb or 0),
@@ -359,6 +363,7 @@ def main() -> None:
     parser.add_argument("--dry-check", action="store_true", help="Verify config and exit cleanly without API calls")
     parser.add_argument("--use-llm", action="store_true", help="Enable LLM auditor (only after EPN AI Tools approval)")
     parser.add_argument("--sort", choices=["auto", "price", "newlyListed"], default="auto", help="eBay sort mode")
+    parser.add_argument("--regions", default="", help="Comma-separated region filter (e.g. DE or US,AU)")
     parser.add_argument("--skip-ingest", action="store_true", help="Skip eBay API ingest and re-audit/build/deploy existing DB")
     args = parser.parse_args()
 
@@ -385,7 +390,8 @@ def main() -> None:
         if not ebay_id or not ebay_sec:
             print("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET not set yet — skipping live ingest (waiting for eBay Dev approval).")
             sys.exit(0)
-        new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort)
+        reg_filter = {r.strip().upper() for r in args.regions.split(",") if r.strip()} if args.regions else None
+        new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort, regions_filter=reg_filter)
 
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)

@@ -155,6 +155,7 @@ TARGETS = [
 MARKETPLACES = [
     ("US", "EBAY_US", "USD"),
     ("AU", "EBAY_AU", "AUD"),
+    ("DE", "EBAY_DE", "EUR"),
     ("UK", "EBAY_GB", "GBP"),
 ]
 
