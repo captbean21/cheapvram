@@ -20,7 +20,16 @@ DATA_FILE = ROOT / "data" / "listings.json"
 SEED_FILE = ROOT / "data" / "seed_listings.json"
 DIST = ROOT / "dist"
 SITE_URL = os.environ.get("SITE_URL", "https://cheapvram.pages.dev").rstrip("/")
-EPN_CAMPID = os.environ.get("EPN_CAMPID", "").strip()
+EPN_MKRIDS = {
+    "US": "711-53200-19255-0",
+    "AU": "705-53470-19255-0",
+    "UK": "710-53481-19255-0",
+    "DE": "707-53477-19255-0",
+}
+
+
+def get_epn_campid() -> str:
+    return os.environ.get("EPN_CAMPID", "").strip()
 
 EBAY_DOMAINS = {
     "US": ("https://www.ebay.com/sch/i.html", "5338-US", "$"),
@@ -548,13 +557,100 @@ def make_ebay_url(item: dict) -> str:
         "LH_BIN": "1",
         "_sop": "15",
     }
-    if EPN_CAMPID:
+    campid = get_epn_campid()
+    if campid:
+        params["mkevt"] = "1"
         params["mkcid"] = "1"
-        params["mkrid"] = {"US": "711-53200-19255-0", "AU": "705-53470-19255-0", "UK": "710-53481-19255-0", "DE": "707-53477-19255-0"}.get(region, "711-53200-19255-0")
-        params["campid"] = EPN_CAMPID
+        params["mkrid"] = EPN_MKRIDS.get(region, EPN_MKRIDS["US"])
+        params["campid"] = campid
         params["customid"] = f"cv-{region.lower()}-{item.get('tab', 'x')}-{item.get('slug', 'x')}"[:250]
         params["toolid"] = "10001"
     return f"{base}?{urllib.parse.urlencode(params)}"
+
+
+def make_build_ebay_url(query: str, region: str, customid: str) -> str:
+    base, _, _ = EBAY_DOMAINS.get(region, EBAY_DOMAINS["US"])
+    params = {
+        "_nkw": query,
+        "LH_BIN": "1",
+        "_sop": "15",
+    }
+    campid = get_epn_campid()
+    if campid:
+        params["mkevt"] = "1"
+        params["mkcid"] = "1"
+        params["mkrid"] = EPN_MKRIDS.get(region, EPN_MKRIDS["US"])
+        params["campid"] = campid
+        params["customid"] = customid[:250]
+        params["toolid"] = "10001"
+    return f"{base}?{urllib.parse.urlencode(params)}"
+
+
+BUILD_COMPANIONS: dict[str, dict] = {
+    "nvidia-tesla-v100-32gb": {
+        "heading": "Complete the Build — Native PCIe V100 32GB Essentials",
+        "disclosure": (
+            "Applies to native PCIe V100 32GB cards only (not SXM2/converted boards). "
+            "Links below open live eBay search results (unvetted listings — verify seller specs, pinout, and fit); "
+            "CheapVRAM may earn an affiliate commission."
+        ),
+        "cards": [
+            {
+                "title": "Active Cooling Shroud & Blower (Tower Installs)",
+                "copy": (
+                    "The 250W passive heatsink expects forced airflow through the heatsink. "
+                    "In a tower workstation, pair a V100-compatible shroud with a high-static-pressure blower "
+                    "and verify temperatures under sustained load (advertised free-air CFM alone isn't enough)."
+                ),
+                "query": "Tesla V100 fan shroud",
+                "tag": "v100-shroud",
+            },
+            {
+                "title": "Dual 8-pin PCIe → 8-pin CPU/EPS Power Adapter (If PSU Lacks Spare EPS)",
+                "copy": (
+                    "Native PCIe V100 32GB uses an 8-pin CPU/EPS-12V header, not standard GPU PCIe 8-pin. "
+                    "Only use a dual-8-pin-PCIe → 8-pin-EPS adapter if your PSU lacks a spare PSU-compatible CPU/EPS cable "
+                    "(never mix generic modular cables); connect both PCIe inputs and verify pinout and PSU wattage before powering on."
+                ),
+                "query": "Tesla V100 power cable 8 pin",
+                "tag": "v100-eps",
+            },
+        ],
+    }
+}
+
+
+def render_build_companions(slug: str) -> str:
+    cfg = BUILD_COMPANIONS.get(slug)
+    if not cfg:
+        return ""
+    cards_html: list[str] = []
+    for card in cfg["cards"]:
+        pill_parts: list[str] = []
+        for reg in ("US", "AU", "DE", "UK"):
+            cid = f"cv-build-{reg.lower()}-{card['tag']}"
+            href = html.escape(make_build_ebay_url(card["query"], reg, cid), quote=True)
+            pill_parts.append(
+                f'<a class="pill" style="text-decoration:none;" '
+                f'href="{href}" target="_blank" rel="nofollow sponsored noopener">{html.escape(reg)} ↗</a>'
+            )
+        pills = " ".join(pill_parts)
+        cards_html.append(
+            f'<div class="guide-card">'
+            f'<h3>{html.escape(card["title"])}</h3>'
+            f'<p style="margin-bottom:10px;line-height:1.45;">{html.escape(card["copy"])}</p>'
+            f'<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">'
+            f'<span style="font-size:11.5px;color:var(--muted);">Search eBay:</span>{pills}'
+            f'</div>'
+            f'</div>'
+        )
+    return (
+        f'<section id="complete-the-build" style="margin-top:24px;">'
+        f'<h3 style="margin:0 0 6px;font-size:15px;">{html.escape(cfg["heading"])}</h3>'
+        f'<p style="margin:0 0 8px;color:var(--muted);font-size:12px;line-height:1.45;">{html.escape(cfg["disclosure"])}</p>'
+        f'<div class="guides-grid" style="margin-top:8px;">{"".join(cards_html)}</div>'
+        f'</section>'
+    )
 
 
 def enrich_items(raw_items: list[dict]) -> list[dict]:
@@ -1431,6 +1527,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
         )
         related_html = f'<section style="margin-top:24px;"><h3 style="margin:0 0 8px;font-size:15px;">Related Guides &amp; Comparisons</h3><div class="guides-grid" style="margin-top:0;">{cards}</div></section>'
 
+    companions_html = render_build_companions(slug)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1462,6 +1559,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
       {specs_html}
     </div>
     {"".join(region_sections)}
+    {companions_html}
     {related_html}
     <footer>
       <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
