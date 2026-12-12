@@ -499,6 +499,17 @@ tr.trap-row td { background: var(--danger-dim); opacity: 0.82; }
 }
 .guide-card h3 { margin: 0 0 4px; font-size: 13.5px; }
 .guide-card p { margin: 0; color: var(--muted); font-size: 12px; }
+.build-toggle { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+.build-toggle summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 44px; padding: 10px 14px; cursor: pointer;
+  font-weight: 600; font-size: 13.5px; color: var(--text); list-style: none;
+}
+.build-toggle summary::-webkit-details-marker { display: none; }
+.build-toggle summary::after { content: "▸"; color: var(--accent); font-size: 14px; flex-shrink: 0; }
+.build-toggle[open] summary::after { content: "▾"; }
+.build-toggle summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.build-toggle-body { padding: 0 14px 14px; border-top: 1px solid var(--border); }
 footer {
   margin-top: 32px;
   padding-top: 16px;
@@ -645,10 +656,14 @@ def render_build_companions(slug: str) -> str:
             f'</div>'
         )
     return (
-        f'<section id="complete-the-build" style="margin-top:24px;">'
-        f'<h3 style="margin:0 0 6px;font-size:15px;">{html.escape(cfg["heading"])}</h3>'
-        f'<p style="margin:0 0 8px;color:var(--muted);font-size:12px;line-height:1.45;">{html.escape(cfg["disclosure"])}</p>'
-        f'<div class="guides-grid" style="margin-top:8px;">{"".join(cards_html)}</div>'
+        f'<section id="complete-the-build" style="margin:14px 0 6px;">'
+        f'<p style="margin:0 0 6px;color:var(--muted);font-size:12px;line-height:1.45;">'
+        f'Native PCIe V100 32GB only (not SXM2/converted). Expanded links open live eBay search results '
+        f'(unvetted listings — verify pinout/fit); CheapVRAM may earn an affiliate commission.</p>'
+        f'<details class="build-toggle">'
+        f'<summary>Complete the build: cooling shroud &amp; EPS power adapter (US / AU / DE / UK)</summary>'
+        f'<div class="build-toggle-body"><div class="guides-grid" style="margin-top:12px;">{"".join(cards_html)}</div></div>'
+        f'</details>'
         f'</section>'
     )
 
@@ -1558,8 +1573,8 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
       <p style="margin:0;line-height:1.55;">{html.escape(summary_text)}</p>
       {specs_html}
     </div>
-    {"".join(region_sections)}
     {companions_html}
+    {"".join(region_sections)}
     {related_html}
     <footer>
       <div><a href="/">CheapVRAM Home</a> · <a href="/about/">How It Works</a> · <a href="/privacy/">Privacy &amp; Disclosure</a></div>
