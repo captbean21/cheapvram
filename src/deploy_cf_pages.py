@@ -118,12 +118,17 @@ def main() -> None:
     for fp in sorted(DIST.rglob("*")):
         if not fp.is_file():
             continue
-        rel = "/" + str(fp.relative_to(DIST)).replace("\\", "/")
+        rel_path = fp.relative_to(DIST)
+        if fp.name.startswith(".") or any(part.startswith(".") for part in rel_path.parts):
+            continue
+        rel = "/" + str(rel_path).replace("\\", "/")
         raw = fp.read_bytes()
         h = file_hash_32(raw, fp.suffix)
         ctype, _ = mimetypes.guess_type(str(fp))
         if fp.suffix == ".xml":
             ctype = "application/xml"
+        elif fp.suffix == ".json":
+            ctype = "application/json"
         ctype = ctype or "application/octet-stream"
         manifest[rel] = h
         assets_by_hash[h] = {

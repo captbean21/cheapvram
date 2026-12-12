@@ -5,6 +5,7 @@ Generates zero-dependency, diskprices-style HTML tables + hardware-spec SEO guid
 deep-linkable URL query state, RSS feed, and sitemap for Cloudflare Pages deployment.
 """
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -580,8 +581,104 @@ def enrich_items(raw_items: list[dict]) -> list[dict]:
     return enriched
 
 
-def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> str:
-    items_json = json.dumps(items, separators=(",", ":"))
+FRONTEND_KEYS = (
+    "tab", "region", "slug", "model", "title", "url",
+    "price", "shipping", "shipping_known", "currency", "currency_symbol",
+    "unit_amount", "unit_label", "unit_shipped", "unit_base", "shipped_total",
+    "median_30d", "median_n", "pct_below_median",
+    "subcat", "badges", "ai_note", "bandwidth_gbs", "stick_gb", "is_trap",
+)
+
+
+def slim_for_frontend(items: list[dict]) -> list[dict]:
+    slimmed: list[dict] = []
+    for it in items:
+        row = {k: it.get(k) for k in FRONTEND_KEYS}
+        if not isinstance(row["badges"], list):
+            row["badges"] = []
+        if row["ai_note"] is None:
+            row["ai_note"] = ""
+        row["is_trap"] = bool(row["is_trap"])
+        slimmed.append(row)
+    return slimmed
+
+
+def _badge_class_py(b: str) -> str:
+    s = b.lower()
+    if "trap" in s:
+        return "trap"
+    if any(k in s for k in ("needs", "server only", "22110", "shroud", "520b", "no fp16")):
+        return "warn"
+    if any(k in s for k in ("brand new", "psu included", "ecc udimm", "plp", "98%", "97%")):
+        return "good"
+    return ""
+
+
+def render_static_fallback_rows(items: list[dict], limit: int = 15) -> str:
+    candidates = [
+        it for it in items
+        if it.get("tab") == "gpus"
+        and it.get("region") == "US"
+        and not it.get("is_trap")
+        and it.get("subcat") != "server_sxm"
+        and str(it.get("url", "")).startswith("https://")
+    ]
+    candidates.sort(key=lambda x: float(x.get("unit_shipped", 999999)))
+    rows_html: list[str] = []
+    for it in candidates[:limit]:
+        sym = html.escape(str(it.get("currency_symbol", "$")), quote=True)
+        u = f"{float(it['unit_shipped']):.2f}"
+        p = f"{float(it['shipped_total']):.2f}"
+        unit_label = html.escape(str(it.get("unit_label", "GB")), quote=True)
+        ship_val = float(it.get("shipping", 0.0) or 0.0)
+        ship_known = it.get("shipping_known", 1) != 0
+        if not ship_known:
+            ship_note = "(+ ship TBD)"
+        elif ship_val > 0:
+            ship_note = f"(incl. {it.get('currency_symbol', '$')}{ship_val:.0f} ship)"
+        else:
+            ship_note = "(free ship)"
+        med_n = int(it.get("median_n", 0) or 0)
+        n_tag = f" (n={med_n})" if med_n > 0 else ""
+        pct = float(it.get("pct_below_median", 0.0) or 0.0)
+        med = float(it.get("median_30d", 0.0) or 0.0)
+        if pct >= 5:
+            med_badge = f'<span class="deal-good">-{pct:.0f}% vs ask{html.escape(n_tag, quote=True)}</span>'
+        else:
+            med_badge = f'<span class="mono" style="color:var(--muted);">{sym}{med:.0f} ask med{html.escape(n_tag, quote=True)}</span>'
+        badges_html = "".join(
+            f'<span class="badge {_badge_class_py(str(b))}">{html.escape(str(b), quote=True)}</span>'
+            for b in (it.get("badges") or [])
+        )
+        spec_cell = html.escape(f"{it.get('unit_amount')} {it.get('unit_label')}", quote=True)
+        bw = int(it.get("bandwidth_gbs", 0) or 0)
+        if bw > 0:
+            spec_cell += f'<div style="color:var(--muted);font-size:11px;">{bw} GB/s</div>'
+        ai_note = str(it.get("ai_note") or "")
+        note_html = f'<div class="ai-note">{html.escape(ai_note, quote=True)}</div>' if ai_note else ""
+        url = html.escape(str(it["url"]), quote=True)
+        title = html.escape(str(it["title"]), quote=True)
+        slug = html.escape(str(it["slug"]), quote=True)
+        model = html.escape(str(it["model"]), quote=True)
+        region = html.escape(str(it["region"]), quote=True)
+        rows_html.append(
+            f'<tr>'
+            f'<td class="unit-price">{sym}{u}<span style="color:var(--muted);font-weight:400;font-size:11px;">/{unit_label}</span></td>'
+            f'<td class="mono"><strong>{sym}{p}</strong><div style="color:var(--muted);font-size:11px;">{html.escape(ship_note, quote=True)}</div></td>'
+            f'<td>{med_badge}</td>'
+            f'<td class="mono">{spec_cell}</td>'
+            f'<td class="mono">{region}</td>'
+            f'<td><div><a href="{url}" target="_blank" rel="nofollow sponsored noopener"><strong>{title}</strong></a></div>'
+            f'<div>{badges_html} <a href="/guides/{slug}/" style="font-size:11.5px;margin-left:4px;">[{model} specs &amp; guide]</a></div>'
+            f'{note_html}</td>'
+            f'<td><a class="buy-btn" href="{url}" target="_blank" rel="nofollow sponsored noopener">View on eBay ↗</a></td>'
+            f'</tr>'
+        )
+    return "\n".join(rows_html)
+
+
+def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_ver: str) -> str:
+    fallback_rows_html = render_static_fallback_rows(items, 15)
     comp_cards = "\n".join(
         f'<a class="guide-card" href="/guides/{html.escape(c["slug"])}/">'
         f'<h3>{html.escape(c["title"])}</h3>'
@@ -675,6 +772,8 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
       <div class="disclosure-bar" style="margin-top:12px;">JavaScript is required for interactive table filtering — browse the static HTML <a href="#guides">hardware price guides</a> below.</div>
     </noscript>
 
+    <div id="data-status" class="disclosure-bar" style="margin-top:10px;">Loading live filters across US / AU / DE / UK… (showing top US GPU deals preview)</div>
+
     <div class="table-wrap">
       <table>
         <thead>
@@ -688,7 +787,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
             <th>Link</th>
           </tr>
         </thead>
-        <tbody id="rows"></tbody>
+        <tbody id="rows">{fallback_rows_html}</tbody>
       </table>
     </div>
 
@@ -715,7 +814,19 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
   </div>
 
   <script>
-  const ITEMS = {items_json};
+  const DATA_URL = "/data/listings.json?v={data_ver}";
+  const VALID_REGIONS = ["ALL", "US", "AU", "DE", "UK"];
+  let ITEMS = [];
+  let dataLoaded = false;
+  let loadSeq = 0;
+  const FALLBACK_ROWS_HTML = document.getElementById("rows").innerHTML;
+
+  function safeGetStorage(key) {{
+    try {{ return window.localStorage.getItem(key); }} catch (_) {{ return null; }}
+  }}
+  function safeSetStorage(key, val) {{
+    try {{ window.localStorage.setItem(key, val); }} catch (_) {{}}
+  }}
 
   const TAB_CONFIG = {{
     gpus: {{
@@ -752,8 +863,8 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
   }};
 
   function detectDefaultRegion() {{
-    const saved = localStorage.getItem("cv_region");
-    if (saved) return saved;
+    const saved = safeGetStorage("cv_region");
+    if (saved && VALID_REGIONS.includes(saved)) return saved;
     const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || "").toLowerCase();
     if (tz.startsWith("australia/")) return "AU";
     if (tz === "europe/berlin" || tz === "europe/vienna" || tz === "europe/zurich") return "DE";
@@ -923,14 +1034,16 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
         state.urlTouched = true;
         state[btn.dataset.fkey] = btn.dataset.fval;
         renderFilters();
-        renderModelSelect();
-        renderTable();
+        if (dataLoaded) {{
+          renderModelSelect();
+          renderTable();
+        }}
         syncUrl();
       }});
     }});
 
     renderSortAndBudgetOptions();
-    renderModelSelect();
+    if (dataLoaded) renderModelSelect();
   }}
 
   function renderTable() {{
@@ -1046,6 +1159,61 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     }}).join("");
   }}
 
+  function isValidRow(it) {{
+    if (!it || typeof it !== "object") return false;
+    const reqStr = ["tab", "region", "slug", "model", "title", "url", "currency", "currency_symbol", "unit_label", "subcat"];
+    for (let i = 0; i < reqStr.length; i++) {{
+      if (typeof it[reqStr[i]] !== "string") return false;
+    }}
+    if (!it.url.startsWith("https://")) return false;
+    const reqNum = ["price", "shipping", "unit_amount", "unit_shipped", "unit_base", "shipped_total", "median_30d", "pct_below_median"];
+    for (let i = 0; i < reqNum.length; i++) {{
+      if (typeof it[reqNum[i]] !== "number" || !Number.isFinite(it[reqNum[i]])) return false;
+    }}
+    if (it.badges != null && !Array.isArray(it.badges)) return false;
+    return true;
+  }}
+
+  async function loadListings(isRetry) {{
+    const seq = ++loadSeq;
+    const statusEl = document.getElementById("data-status");
+    if (statusEl) {{
+      statusEl.style.display = "";
+      statusEl.textContent = "Loading live filters across US / AU / DE / UK… (showing top US GPU deals preview)";
+    }}
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {{
+      const url = isRetry ? `${{DATA_URL}}&r=${{Date.now()}}` : DATA_URL;
+      const resp = await fetch(url, {{ signal: ctrl.signal, cache: isRetry ? "no-store" : "default" }});
+      if (!resp.ok) throw new Error(`HTTP ${{resp.status}}`);
+      const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+      if (!ctype.includes("application/json")) throw new Error("Unexpected content-type");
+      const data = await resp.json();
+      if (!Array.isArray(data) || !data.every(isValidRow)) throw new Error("Invalid listings schema");
+      if (seq !== loadSeq) return;
+      ITEMS = data;
+      renderFilters();
+      renderModelSelect();
+      renderTable();
+      dataLoaded = true;
+      if (statusEl) statusEl.style.display = "none";
+    }} catch (_err) {{
+      if (seq !== loadSeq) return;
+      dataLoaded = false;
+      ITEMS = [];
+      document.getElementById("rows").innerHTML = FALLBACK_ROWS_HTML;
+      if (statusEl) {{
+        statusEl.style.display = "";
+        statusEl.innerHTML = '<span>Live filter data unavailable — showing static top US GPU deals.</span> <button type="button" id="retry-load-btn" class="pill">Retry</button>';
+        const retryBtn = document.getElementById("retry-load-btn");
+        if (retryBtn) retryBtn.addEventListener("click", () => loadListings(true));
+      }}
+    }} finally {{
+      clearTimeout(timer);
+    }}
+  }}
+
   initStateFromUrl();
 
   document.querySelectorAll(".region-btn").forEach(btn => {{
@@ -1053,11 +1221,13 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     btn.addEventListener("click", () => {{
       state.urlTouched = true;
       state.region = btn.dataset.region;
-      localStorage.setItem("cv_region", state.region);
+      safeSetStorage("cv_region", state.region);
       document.querySelectorAll(".region-btn").forEach(b => b.classList.toggle("active", b.dataset.region === state.region));
       renderSortAndBudgetOptions();
-      renderModelSelect();
-      renderTable();
+      if (dataLoaded) {{
+        renderModelSelect();
+        renderTable();
+      }}
       syncUrl();
     }});
   }});
@@ -1076,7 +1246,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
       state.modelSlug = "all";
       document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
       renderFilters();
-      renderTable();
+      if (dataLoaded) renderTable();
       syncUrl();
     }});
   }});
@@ -1084,21 +1254,21 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
   document.getElementById("model-select").addEventListener("change", e => {{
     state.urlTouched = true;
     state.modelSlug = e.target.value;
-    renderTable();
+    if (dataLoaded) renderTable();
     syncUrl();
   }});
 
   document.getElementById("max-price-select").addEventListener("change", e => {{
     state.urlTouched = true;
     state.maxPrice = e.target.value;
-    renderTable();
+    if (dataLoaded) renderTable();
     syncUrl();
   }});
 
   document.getElementById("search-box").addEventListener("input", e => {{
     state.urlTouched = true;
     state.search = e.target.value;
-    renderTable();
+    if (dataLoaded) renderTable();
     syncUrl();
   }});
 
@@ -1107,15 +1277,20 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
     const [by, asc] = e.target.value.split(":");
     state.sortBy = by;
     state.sortAsc = asc === "1";
-    renderTable();
+    if (dataLoaded) renderTable();
     syncUrl();
   }});
 
-  document.getElementById("inc-ship").addEventListener("change", e => {{ state.incShip = e.target.checked; renderTable(); }});
+  document.getElementById("inc-ship").addEventListener("change", e => {{
+    state.incShip = e.target.checked;
+    if (dataLoaded) renderTable();
+  }});
   document.getElementById("hide-traps").addEventListener("change", e => {{
     state.hideTraps = e.target.checked;
-    renderModelSelect();
-    renderTable();
+    if (dataLoaded) {{
+      renderModelSelect();
+      renderTable();
+    }}
   }});
 
   document.getElementById("copy-link-btn").addEventListener("click", () => {{
@@ -1139,21 +1314,21 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str) -> st
       if (state.sortBy === key) state.sortAsc = !state.sortAsc;
       else {{ state.sortBy = key; state.sortAsc = true; }}
       renderSortAndBudgetOptions();
-      renderTable();
+      if (dataLoaded) renderTable();
       syncUrl();
     }});
   }});
 
   renderFilters();
-  renderTable();
+  loadListings(false);
 
   const themeBtn = document.getElementById("theme-toggle");
   function applyTheme(t) {{
     document.documentElement.setAttribute("data-theme", t);
     themeBtn.textContent = t === "dark" ? "☀️ Day" : "🌙 Dark";
-    localStorage.setItem("cv_theme", t);
+    safeSetStorage("cv_theme", t);
   }}
-  applyTheme(localStorage.getItem("cv_theme") || "light");
+  applyTheme(safeGetStorage("cv_theme") || "light");
   themeBtn.addEventListener("click", () => {{
     const cur = document.documentElement.getAttribute("data-theme") || "light";
     applyTheme(cur === "dark" ? "light" : "dark");
@@ -1510,7 +1685,16 @@ def main() -> None:
         gdir.mkdir(parents=True, exist_ok=True)
         (gdir / "index.html").write_text(build_guide_page(slug, grp, built_ts, rel), encoding="utf-8")
 
-    (DIST / "index.html").write_text(build_index_html(items, guides_meta, built_ts), encoding="utf-8")
+    frontend_items = slim_for_frontend(items)
+    json_bytes = json.dumps(frontend_items, separators=(",", ":")).encode("utf-8")
+    data_ver = hashlib.sha256(json_bytes).hexdigest()[:8]
+    data_dir = DIST / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    tmp_json = data_dir / ".listings.json.tmp"
+    tmp_json.write_bytes(json_bytes)
+    os.replace(tmp_json, data_dir / "listings.json")
+
+    (DIST / "index.html").write_text(build_index_html(items, guides_meta, built_ts, data_ver), encoding="utf-8")
     for comp in COMPARISON_GUIDES:
         cdir = DIST / "guides" / comp["slug"]
         cdir.mkdir(parents=True, exist_ok=True)
