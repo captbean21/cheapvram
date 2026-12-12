@@ -21,7 +21,7 @@ from pathlib import Path
 from config_targets import MARKETPLACES, TARGETS
 
 ROOT = Path(__file__).resolve().parent.parent
-DB_PATH = ROOT / "data" / "cheapvram.db"
+DB_PATH = Path(os.environ.get("CHEAPVRAM_DB_PATH", str(ROOT / "data" / "cheapvram.db")))
 
 DAILY_API_QUOTA_LIMIT = 4800
 REGION_INTERVAL_HOURS = {"US": 1, "AU": 2, "UK": 3, "DE": 3}
@@ -75,7 +75,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             has_ecc INTEGER DEFAULT 0,
             stick_gb REAL DEFAULT 0,
             shipping_known INTEGER DEFAULT 0,
-            seller_score INTEGER DEFAULT NULL
+            seller_score INTEGER DEFAULT NULL,
+            ingest_trap INTEGER DEFAULT 0,
+            is_variation INTEGER DEFAULT 0
         )
     """)
     try:
@@ -89,6 +91,14 @@ def init_db(conn: sqlite3.Connection) -> None:
         pass
     try:
         conn.execute("ALTER TABLE listings ADD COLUMN seller_score INTEGER DEFAULT NULL")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE listings ADD COLUMN ingest_trap INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE listings ADD COLUMN is_variation INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
         pass
     conn.execute("""
@@ -293,6 +303,8 @@ def ingest_once(
         cur_scale = fx_floor_scale.get(expected_cur, 1.0)
         zip_code = ZIP_MAP.get(region, "")
         for tgt in TARGETS:
+            if tgt.get("regions") and region not in tgt["regions"]:
+                continue
             base_min = float(tgt.get("min_price", 0))
             scaled_min = base_min * cur_scale if base_min > 0 else 0.0
             ref_id = f"cv-{region.lower()}-{tgt['tab']}-{tgt['slug']}"[:250]
@@ -337,33 +349,42 @@ def ingest_once(
                 cond_id = str(it.get("conditionId") or "")
                 seller_fb, seller_score = parse_seller_metrics(it.get("seller"))
                 low_fb = seller_score is not None and seller_score < 5
-                pre_trap = 1 if (
+                is_var = 1 if (it.get("itemGroupType") == "SELLER_DEFINED_VARIATIONS") else 0
+                ingest_trap = 1 if (
                     TRAP_REGEX.search(title)
                     or (tgt["tab"] == "nodes" and NODE_TRAP_REGEX.search(title))
                     or cond_id == "7000"
                     or seller_fb < 95.0
                     or low_fb
+                    or is_var
                 ) else 0
                 unit_amt = float(tgt["unit_amount"]) if tgt["unit_amount"] > 0 else 1.0
 
                 existing = conn.execute(
-                    "SELECT seller_score, is_trap FROM listings WHERE item_id = ?",
+                    "SELECT seller_score, is_trap, ingest_trap, is_variation FROM listings WHERE item_id = ?",
                     (item_id,),
                 ).fetchone()
                 if existing is not None:
                     eff_score = seller_score if seller_score is not None else existing[0]
                     old_low = existing[0] is not None and existing[0] < 5
                     new_low = eff_score is not None and eff_score < 5
-                    needs_reaudit = (old_low != new_low) or ((new_low or seller_fb < 95.0) and existing[1] == 0)
+                    old_ingest_trap = int(existing[2] or 0)
+                    old_is_var = int(existing[3] or 0)
+                    needs_reaudit = (
+                        (old_low != new_low)
+                        or (old_ingest_trap != ingest_trap)
+                        or (old_is_var != is_var)
+                        or (ingest_trap == 1 and existing[1] == 0)
+                    )
                     if needs_reaudit:
                         conn.execute(
-                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, audited=0 WHERE item_id=?",
-                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, item_id),
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=?, audited=0 WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, item_id),
                         )
                     else:
                         conn.execute(
-                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=? WHERE item_id=?",
-                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, item_id),
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=? WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, item_id),
                         )
                 else:
                     conn.execute(
@@ -371,14 +392,14 @@ def ingest_once(
                             item_id, tab, subcat, region, currency, model, slug, title,
                             price, shipping, shipping_known, shipped_total, unit_amount, unit_label,
                             condition, affiliate_url, query, first_seen, last_seen,
-                            audited, is_trap, seller_score
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            audited, is_trap, seller_score, ingest_trap, is_variation
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             item_id, tgt["tab"], tgt["subcat"], region, cur,
                             tgt["model"], tgt["slug"], title,
                             price, ship, ship_known, total, unit_amt, tgt["unit_label"],
                             cond, aff_url, tgt["query"], now, now,
-                            0, pre_trap, seller_score,
+                            0, ingest_trap, seller_score, ingest_trap, is_var,
                         ),
                     )
                     new_count += 1

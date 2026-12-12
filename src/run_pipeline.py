@@ -8,6 +8,7 @@ CheapVRAM End-to-End Pipeline (v1.1):
 """
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import re
@@ -15,17 +16,19 @@ import sqlite3
 import statistics
 import sys
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 from build_site import main as build_site_main
 from config_targets import SLUG_SPECS, TARGETS
-from deploy_cf_pages import load_env, main as deploy_main
+from deploy_cf_pages import deploy as deploy_cf_pages, load_env
 from ebay_ingest import DB_PATH, NODE_TRAP_REGEX, TRAP_REGEX, compute_30d_medians, ingest_once, init_db
 from llm_auditor import audit_pending
 
 ROOT = Path(__file__).resolve().parent.parent
-LISTINGS_JSON = ROOT / "data" / "listings.json"
+LISTINGS_JSON = Path(os.environ.get("CHEAPVRAM_LISTINGS_JSON", str(ROOT / "data" / "listings.json")))
 DEFAULT_ENV = Path(os.environ.get("CHEAPVRAM_ENV", "/etc/cheapvram/cheapvram.env"))
+LOCK_PATH = Path(os.environ.get("CHEAPVRAM_LOCK_PATH", "/run/lock/cheapvram.lock"))
 BASE_UNIT_BY_QUERY = {t["query"]: float(t["unit_amount"] or 1.0) for t in TARGETS}
 
 STORAGE_UNCONDITIONAL_TRAP = re.compile(
@@ -41,25 +44,228 @@ STORAGE_CADDY = re.compile(r"\b(caddy|tray|rahmen|einschub)\b", re.I)
 STORAGE_INCLUDED_PREFIX = re.compile(r"\b(?:with|w/|incl\.?|inkl\.?|mit)\s+(?:hdd\s+|ssd\s+|drive\s+)?$", re.I)
 
 RAM_SLASH_VARIANT = re.compile(
-    r"(?<![xX×\d])\b(?:4|8|16|32|64|128)\s*/\s*(?:8|16|32|64|128|256)(?:\s*/\s*(?:16|32|64|128|256))*\s*GB\b",
+    r"(?<![xX×\d])\b(?:4|8|16|32|64|128|256)\s*/\s*(?:8|16|32|64|128|256|384|512|768)(?:\s*/\s*(?:16|32|64|128|256|384|512|768))*\s*GB\b",
     re.I,
 )
 RAM_SPACE_VARIANT = re.compile(
-    r"(?<![xX×\d])\b(?:4|8|16|32|64)\s+(?:8|16|32|64|128)\s+(?:16|32|64|128|256)\s*GB\b",
+    r"(?<![xX×\d])\b(?:4|8|16|32|64)\s+(?:8|16|32|64|128|256)\s+(?:16|32|64|128|256|384|512)\s*GB\b",
     re.I,
 )
 RAM_LIST_VARIANT = re.compile(
-    r"\b(?:4|8|16|32|64)\s*GB[\s,/]+(?:8|16|32|64|128)\s*GB[\s,/]+(?:16|32|64|128|256)\s*GB\b",
+    r"\b(?:4|8|16|32|64)\s*GB[\s,/]+(?:8|16|32|64|128|256)\s*GB[\s,/]+(?:16|32|64|128|256|384|512)\s*GB\b",
     re.I,
 )
 RAM_EXPLICIT_TOTAL = re.compile(
-    r"\b(?:insg\.?|insgesamt|gesamt|total)\s*[:=]?\s*(4|8|16|32|64|128|256|512)\s*GB\b",
+    r"\b(?:insg\.?|insgesamt|gesamt|total)\s*[:=]?\s*(?:(4|8|16|32|64|128|192|256|384|512|768|1024)\s*GB|(1)\s*TB)\b",
+    re.I,
+)
+RAM_KIT_NXM = re.compile(
+    r"\b(\d{1,3})\s*[xX×]\s*-?\s*(?:[A-Za-z0-9+/.-]+\s+){0,3}?(2|4|8|16|32|64|128|192|256)\s*GB\b",
+    re.I,
+)
+RAM_KIT_MXN = re.compile(
+    r"\b(2|4|8|16|32|64|128|192|256)\s*GB\s*[xX×]\s*(\d{1,2})\b",
+    re.I,
+)
+RAM_KIT_PAREN = re.compile(
+    r"\(\s*(\d{1,2})\s*[xX×]\s*(2|4|8|16|32|64|128|192|256)\s*\)",
+    re.I,
+)
+RAM_STANDALONE_CAP = re.compile(
+    r"\b(?:(2|4|8|16|32|64|128|192|256|384|512|768|1024)\s*GB|(1)\s*TB)\b",
+    re.I,
+)
+RAM_LOT_QTY = re.compile(
+    r"\b(?:lot\s+of|qty\.?|quantity|pack\s+of|set\s+of)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:pcs|pieces|sticks|modules|dimms)\b",
     re.I,
 )
 
 
 def _has_mult_prefix(title: str, start: int) -> bool:
     return bool(re.search(r"\d\s*[xX×]\s*$", title[:start]))
+
+
+def parse_ram_spec(title: str, subcat: str, base_unit: float) -> dict:
+    """Reconcile RAM capacity, kit breakdown, memory type (RDIMM/LRDIMM/ECC/3DS), and traps."""
+    trap_reasons: list[str] = []
+    is_trap = False
+    has_ecc = 0
+    mem_type_badge = ""
+    cap_badge = ""
+
+    is_non_ecc = bool(re.search(r"\bnon[- ]?ecc\b|\bno[- ]?ecc\b", title, re.I))
+    if ("ecc" in subcat or "rdimm" in subcat) and is_non_ecc:
+        is_trap = True
+        trap_reasons.append("TRAP: Non-ECC")
+
+    clean_for_type = re.sub(r"\b(?:not|non)[-\s]+(?:lrdimm|rdimm)\b", " ", title, flags=re.I)
+    has_lrdimm = bool(re.search(r"\bLRDIMM\b", clean_for_type, re.I))
+    has_rdimm = bool(re.search(r"\bRDIMM\b", clean_for_type, re.I))
+    if has_lrdimm and has_rdimm:
+        is_trap = True
+        trap_reasons.append("TRAP: Contradictory Spec")
+
+    if has_lrdimm:
+        mem_type_badge = "LRDIMM (Server Only!)"
+        has_ecc = 1
+    elif "rdimm" in subcat or has_rdimm:
+        mem_type_badge = "RDIMM (Server Only!)"
+        has_ecc = 1
+    elif not is_non_ecc and ("ecc_udimm" in subcat or re.search(r"\bECC\b", title, re.I)):
+        mem_type_badge = "ECC UDIMM"
+        has_ecc = 1
+
+    is_3ds = bool(re.search(r"\b3DS\b|\b[248]S[24]Rx\d+\b", title, re.I))
+
+    # Collect kit spans (NxMGB, MGBxN, and unitless parenthesized N x M)
+    kit_matches: list[tuple[int, int, int, int]] = []
+    occupied_spans: list[tuple[int, int]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied_spans)
+
+    for m in RAM_KIT_NXM.finditer(title):
+        q, stick = int(m.group(1)), int(m.group(2))
+        if 1 <= q <= 128 and not _overlaps(m.start(), m.end()):
+            kit_matches.append((m.start(), m.end(), q, stick))
+            occupied_spans.append((m.start(), m.end()))
+    for m in RAM_KIT_MXN.finditer(title):
+        stick, q = int(m.group(1)), int(m.group(2))
+        if 1 <= q <= 64 and not _overlaps(m.start(), m.end()):
+            kit_matches.append((m.start(), m.end(), q, stick))
+            occupied_spans.append((m.start(), m.end()))
+    for m in RAM_KIT_PAREN.finditer(title):
+        q, stick = int(m.group(1)), int(m.group(2))
+        if 1 <= q <= 64 and not _overlaps(m.start(), m.end()):
+            kit_matches.append((m.start(), m.end(), q, stick))
+            occupied_spans.append((m.start(), m.end()))
+
+    m_exp = RAM_EXPLICIT_TOTAL.search(title)
+    explicit_total = (int(m_exp.group(1)) if m_exp.group(1) else 1024) if m_exp else None
+
+    standalone_caps: list[tuple[int, int, int]] = []
+    for m in RAM_STANDALONE_CAP.finditer(title):
+        if _overlaps(m.start(), m.end()):
+            continue
+        cap_val = int(m.group(1)) if m.group(1) else 1024
+        standalone_caps.append((m.start(), m.end(), cap_val))
+
+    m_lot = RAM_LOT_QTY.search(title)
+    lot_qty = int(m_lot.group(1) or m_lot.group(2)) if m_lot else None
+    if lot_qty is not None and not (2 <= lot_qty <= 64):
+        lot_qty = None
+
+    amt = float(base_unit)
+    stick_gb = 0.0
+
+    if len(kit_matches) > 1:
+        unique_kits = list(dict.fromkeys((q, s) for _, _, q, s in kit_matches))
+        distinct_caps = {c for _, _, c in standalone_caps}
+        if len(unique_kits) == 1 and (
+            (explicit_total is not None and explicit_total == unique_kits[0][0] * unique_kits[0][1])
+            or (unique_kits[0][0] * unique_kits[0][1] in distinct_caps)
+        ):
+            kit_matches = [kit_matches[0]]
+
+    if len(kit_matches) == 1:
+        _, _, qty, stick = kit_matches[0]
+        kit_total = qty * stick
+        distinct_caps = {c for _, _, c in standalone_caps}
+        if explicit_total is not None and explicit_total != kit_total:
+            is_trap = True
+            trap_reasons.append("TRAP: Contradictory Spec")
+        elif any(c != kit_total and c != stick for c in distinct_caps):
+            is_trap = True
+            trap_reasons.append("TRAP: Contradictory Spec")
+        elif lot_qty is not None and lot_qty != qty:
+            is_trap = True
+            trap_reasons.append("TRAP: Contradictory Spec")
+        stick_gb = float(stick)
+        amt = float(kit_total)
+        cap_badge = f"{int(amt)}GB Total ({qty}x{stick}GB)"
+    elif len(kit_matches) > 1:
+        total_sum = sum(q * s for _, _, q, s in kit_matches)
+        qty_sum = sum(q for _, _, q, _ in kit_matches)
+        distinct_caps = {c for _, _, c in standalone_caps}
+        if (explicit_total is not None and explicit_total != total_sum) or (
+            distinct_caps and total_sum not in distinct_caps
+        ) or (lot_qty is not None and lot_qty != qty_sum):
+            is_trap = True
+            trap_reasons.append("TRAP: Contradictory Spec")
+        amt = float(total_sum)
+        stick_gb = float(max(s for _, _, _, s in kit_matches))
+        cap_badge = f"{int(amt)}GB Mixed Kit"
+    else:
+        m_sl = RAM_SLASH_VARIANT.search(title)
+        m_sp = RAM_SPACE_VARIANT.search(title)
+        m_ls = RAM_LIST_VARIANT.search(title)
+        if (
+            (m_sl and not _has_mult_prefix(title, m_sl.start()))
+            or (m_sp and not _has_mult_prefix(title, m_sp.start()))
+            or m_ls
+        ):
+            is_trap = True
+            trap_reasons.append("TRAP: Multi-Variant")
+
+        if explicit_total is not None and not standalone_caps:
+            amt = float(explicit_total)
+            stick_gb = amt
+            if not is_trap:
+                cap_badge = f"{int(amt)}GB Total"
+        elif explicit_total is not None and standalone_caps:
+            distinct_caps = sorted({c for _, _, c in standalone_caps} | {explicit_total})
+            if len(distinct_caps) == 2 and lot_qty is not None and lot_qty * distinct_caps[0] == distinct_caps[1]:
+                amt = float(distinct_caps[1])
+                stick_gb = float(distinct_caps[0])
+                cap_badge = f"{int(amt)}GB Lot ({lot_qty}x{distinct_caps[0]}GB)"
+            elif len(distinct_caps) == 1:
+                amt = float(explicit_total)
+                stick_gb = amt
+                cap_badge = f"{int(amt)}GB Total"
+            else:
+                is_trap = True
+                trap_reasons.append("TRAP: Contradictory Spec")
+                amt = float(explicit_total)
+                stick_gb = amt
+        elif standalone_caps:
+            distinct_caps = sorted({c for _, _, c in standalone_caps})
+            if len(distinct_caps) == 2 and lot_qty is not None and lot_qty * distinct_caps[0] == distinct_caps[1]:
+                amt = float(distinct_caps[1])
+                stick_gb = float(distinct_caps[0])
+                cap_badge = f"{int(amt)}GB Lot ({lot_qty}x{distinct_caps[0]}GB)"
+            elif len(distinct_caps) > 1:
+                is_trap = True
+                trap_reasons.append("TRAP: Contradictory Spec")
+                amt = float(standalone_caps[0][2])
+                stick_gb = amt
+            else:
+                cap_val = standalone_caps[0][2]
+                stick_gb = float(cap_val)
+                amt = float(cap_val)
+                already_total = bool(
+                    re.search(rf"\b(?:{cap_val}\s*GB|1\s*TB)\s*(?:kit|total|lot|pack|set)\b", title, re.I)
+                )
+                if lot_qty is not None and not already_total:
+                    amt = float(lot_qty * cap_val)
+                    cap_badge = f"{int(amt)}GB Lot ({lot_qty}x{cap_val}GB)"
+                elif cap_val >= 192:
+                    cap_badge = f"{cap_val}GB Kit"
+        else:
+            is_trap = True
+            trap_reasons.append("TRAP: Unclear Capacity")
+            stick_gb = float(base_unit)
+            amt = float(base_unit)
+
+    return {
+        "unit_amount": amt,
+        "stick_gb": stick_gb,
+        "is_trap": is_trap,
+        "trap_reasons": list(dict.fromkeys(trap_reasons)),
+        "mem_type_badge": mem_type_badge,
+        "is_3ds": is_3ds,
+        "cap_badge": cap_badge,
+        "has_ecc": has_ecc,
+    }
 
 
 def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None = None) -> int:
@@ -69,14 +275,16 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
     rows = conn.execute(
-        "SELECT item_id, tab, subcat, region, slug, query, title, shipped_total, unit_amount, condition, is_trap, seller_score "
+        "SELECT item_id, tab, subcat, region, slug, query, title, shipped_total, unit_amount, condition, is_trap, seller_score, ingest_trap, is_variation "
         "FROM listings WHERE audited = 0"
     ).fetchall()
 
     updated = 0
-    for item_id, tab, subcat, region, slug, query, title, total, unit_amt, condition, pre_trap, seller_score in rows:
+    for item_id, tab, subcat, region, slug, query, title, total, unit_amt, condition, pre_trap, seller_score, ingest_trap, is_variation in rows:
         is_trap = 1 if (
             pre_trap
+            or ingest_trap
+            or is_variation
             or TRAP_REGEX.search(title)
             or (tab == "nodes" and NODE_TRAP_REGEX.search(title))
         ) else 0
@@ -85,6 +293,9 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
         badges: list[str] = []
         has_psu = 0
         has_ecc = 0
+
+        if is_variation:
+            badges.insert(0, "TRAP: Multi-Variant")
 
         if seller_score is not None and seller_score < 5:
             is_trap = 1
@@ -117,67 +328,21 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
             elif slug.startswith("amd-instinct-mi50"):
                 badges.append("ROCm / Vulkan")
         elif tab == "ram":
-            if "ecc" in subcat and re.search(r"\bnon[- ]?ecc\b", title, re.I):
+            ram_res = parse_ram_spec(title, subcat, amt)
+            amt = ram_res["unit_amount"]
+            stick_gb = ram_res["stick_gb"]
+            has_ecc = ram_res["has_ecc"]
+            if ram_res["is_trap"]:
                 is_trap = 1
-                badges.append("TRAP: Non-ECC")
-            m_sl = RAM_SLASH_VARIANT.search(title)
-            m_sp = RAM_SPACE_VARIANT.search(title)
-            m_ls = RAM_LIST_VARIANT.search(title)
-            if (
-                (m_sl and not _has_mult_prefix(title, m_sl.start()))
-                or (m_sp and not _has_mult_prefix(title, m_sp.start()))
-                or m_ls
-            ):
-                is_trap = 1
-                badges.insert(0, "TRAP: Multi-Variant")
-
-            m_exp = RAM_EXPLICIT_TOTAL.search(title)
-            m_kit = re.search(
-                r"\b(\d{1,2})\s*[xX×]\s*(?:[A-Za-z0-9+-]+\s+){0,2}?(4|8|16|32|64|128|256)\s*GB\b",
-                title,
-                re.I,
-            )
-            m_tot = re.search(r"\b(2|4|8|16|32|64|128|256|512)\s*GB\b", title, re.I)
-            if m_exp:
-                amt = float(m_exp.group(1))
-                stick_gb = float(m_kit.group(2)) if m_kit else amt
-                if not is_trap:
-                    badges.append(f"{int(amt)}GB Total")
-            elif m_kit:
-                stick_gb = float(m_kit.group(2))
-                amt = float(int(m_kit.group(1)) * int(m_kit.group(2)))
-                if m_tot and int(m_tot.group(1)) != int(amt) and int(m_tot.group(1)) != int(m_kit.group(2)):
-                    is_trap = 1
-                    badges.append("TRAP: Contradictory Spec")
-                else:
-                    badges.append(f"{int(amt)}GB Total ({m_kit.group(1)}x{m_kit.group(2)}GB)")
-            elif m_tot:
-                stick_gb = float(m_tot.group(1))
-                amt = stick_gb
-                already_total = bool(
-                    re.search(rf"\b{m_tot.group(1)}\s*GB\s*(?:kit|total|lot|pack|set)\b", title, re.I)
-                )
-                m_lot = re.search(
-                    r"\b(?:lot\s+of|qty\.?|quantity|pack\s+of|set\s+of)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:x\b|pcs|pieces|sticks|modules|dimms)\b",
-                    title,
-                    re.I,
-                )
-                if m_lot and not already_total:
-                    qty = int(m_lot.group(1) or m_lot.group(2))
-                    if 2 <= qty <= 64:
-                        amt = float(qty * int(m_tot.group(1)))
-                        badges.append(f"{int(amt)}GB Lot ({qty}x{m_tot.group(1)}GB)")
-            else:
-                is_trap = 1
-                badges.append("TRAP: Unclear Capacity")
-                stick_gb = amt
-
-            if "rdimm" in subcat or re.search(r"\bRDIMM\b", title, re.I):
-                badges.append("RDIMM (Server Only!)")
-                has_ecc = 1
-            elif "ecc_udimm" in subcat or (re.search(r"\bECC\b", title, re.I) and not re.search(r"\bnon[- ]?ecc\b", title, re.I)):
-                badges.append("ECC UDIMM")
-                has_ecc = 1
+            for tr in reversed(ram_res["trap_reasons"]):
+                if tr not in badges:
+                    badges.insert(0, tr)
+            if ram_res["mem_type_badge"]:
+                badges.append(ram_res["mem_type_badge"])
+            if ram_res["is_3ds"]:
+                badges.append("3DS")
+            if ram_res["cap_badge"]:
+                badges.append(ram_res["cap_badge"])
         elif tab == "storage":
             m_acc = STORAGE_ACCESSORY_PHRASE.search(title)
             m_cad = STORAGE_CADDY.search(title)
@@ -232,9 +397,14 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
             badges.insert(0, "TRAP: Price Anomaly")
             note = "Flagged: $/unit <30% of 30d median (likely box/parts/accessory)."
 
+        traps = [b for b in badges if b.upper().startswith("TRAP:")]
+        non_traps = [b for b in badges if not b.upper().startswith("TRAP:") and b != "Brand New"]
+        brand_new = ["Brand New"] if "Brand New" in badges else []
+        ordered_badges = list(dict.fromkeys(traps + non_traps + brand_new))[:5]
+
         conn.execute(
             "UPDATE listings SET audited=1, is_trap=?, unit_amount=?, stick_gb=?, badges_json=?, ai_note=?, has_psu=?, has_ecc=? WHERE item_id=?",
-            (is_trap, amt, stick_gb, json.dumps(badges[:4]), note, has_psu, has_ecc, item_id),
+            (is_trap, amt, stick_gb, json.dumps(ordered_badges), note, has_psu, has_ecc, item_id),
         )
         updated += 1
 
@@ -284,9 +454,38 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
             ).fetchall()
         rows.extend(b_rows)
 
-    rows.extend(conn.execute(
+    seen_ids: set[str] = {r[0] for r in rows}
+    ram_slices = (
+        "stick_gb = 32",
+        "stick_gb >= 64",
+        "unit_amount >= 256",
+        "unit_amount >= 512",
+        "stick_gb >= 32 AND unit_amount >= 256",
+        "stick_gb >= 64 AND unit_amount >= 256",
+    )
+    active_regions = [r[0] for r in conn.execute("SELECT DISTINCT region FROM listings WHERE audited = 1").fetchall()]
+    for region in active_regions:
+        primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
+        for slice_cond in ram_slices:
+            bonus_rows = conn.execute(
+                cols
+                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND tab = 'ram' AND subcat = 'ddr4_rdimm' "
+                + "AND shipped_total IS NOT NULL AND unit_amount IS NOT NULL AND unit_amount > 0 "
+                + f"AND region = ? AND last_seen >= ? AND ({slice_cond}) "
+                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 5",
+                (region, primary_cutoff),
+            ).fetchall()
+            for br in bonus_rows:
+                if br[0] not in seen_ids:
+                    seen_ids.add(br[0])
+                    rows.append(br)
+
+    for tr in conn.execute(
         cols + "FROM listings WHERE audited = 1 AND is_trap = 1 ORDER BY last_seen DESC LIMIT 15"
-    ).fetchall())
+    ).fetchall():
+        if tr[0] not in seen_ids:
+            seen_ids.add(tr[0])
+            rows.append(tr)
     conn.close()
 
     out = []
@@ -422,6 +621,24 @@ def ping_indexnow_daily() -> None:
         print(f"[WARN] IndexNow ping failed (non-fatal): {e}")
 
 
+@contextmanager
+def pipeline_lock():
+    """Acquire an exclusive lock shared between systemd timer runs and manual migrations."""
+    lock_file = LOCK_PATH
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_file, "w")
+    except OSError:
+        lock_file = Path("/tmp/cheapvram.lock")
+        fh = open(lock_file, "w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield lock_file
+    finally:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-check", action="store_true", help="Verify config and exit cleanly without API calls")
@@ -449,31 +666,32 @@ def main() -> None:
         print(f"Dry-check OK | mode={mode} | env={env_path} | eBay keys={'SET' if (ebay_id and ebay_sec) else 'PENDING'} | CF Pages={'SET' if os.environ.get('CF_API_TOKEN') else 'MISSING'}")
         return
 
-    new_items = 0
-    if not args.skip_ingest:
-        if not ebay_id or not ebay_sec:
-            print("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET not set yet — skipping live ingest (waiting for eBay Dev approval).")
-            sys.exit(0)
-        reg_filter = {r.strip().upper() for r in args.regions.split(",") if r.strip()} if args.regions else None
-        new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort, regions_filter=reg_filter)
+    with pipeline_lock():
+        new_items = 0
+        if not args.skip_ingest:
+            if not ebay_id or not ebay_sec:
+                print("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET not set yet — skipping live ingest (waiting for eBay Dev approval).")
+                sys.exit(0)
+            reg_filter = {r.strip().upper() for r in args.regions.split(",") if r.strip()} if args.regions else None
+            new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort, regions_filter=reg_filter)
 
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    init_db(conn)
-    medians = compute_30d_medians(conn)
-    conn.close()
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        init_db(conn)
+        medians = compute_30d_medians(conn)
+        conn.close()
 
-    if args.use_llm:
-        audited = audit_pending(primary_llm, fallback_llm, sniper_hook, medians)
-    else:
-        audited = deterministic_audit(medians)
+        if args.use_llm:
+            audited = audit_pending(primary_llm, fallback_llm, sniper_hook, medians)
+        else:
+            audited = deterministic_audit(medians)
 
-    snaps = record_daily_snapshot()
-    exported = export_listings_json(medians)
-    print(f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): {new_items} new | {audited} audited | {snaps} snapshots | {exported} exported")
+        snaps = record_daily_snapshot()
+        exported = export_listings_json(medians)
+        print(f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): {new_items} new | {audited} audited | {snaps} snapshots | {exported} exported")
 
-    build_site_main()
-    deploy_main()
-    ping_indexnow_daily()
+        build_site_main()
+        deploy_cf_pages(branch="main")
+        ping_indexnow_daily()
 
 
 if __name__ == "__main__":

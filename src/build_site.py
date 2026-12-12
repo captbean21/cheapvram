@@ -16,9 +16,9 @@ from pathlib import Path
 from config_targets import SLUG_SPECS
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_FILE = ROOT / "data" / "listings.json"
+DATA_FILE = Path(os.environ.get("CHEAPVRAM_LISTINGS_JSON", str(ROOT / "data" / "listings.json")))
 SEED_FILE = ROOT / "data" / "seed_listings.json"
-DIST = ROOT / "dist"
+DIST = Path(os.environ.get("CHEAPVRAM_DIST_DIR", str(ROOT / "dist")))
 SITE_URL = os.environ.get("SITE_URL", "https://cheapvram.pages.dev").rstrip("/")
 EPN_MKRIDS = {
     "US": "711-53200-19255-0",
@@ -664,6 +664,10 @@ def render_build_companions(slug: str) -> str:
         f'<summary>Complete the build: cooling shroud &amp; EPS power adapter (US / AU / DE / UK)</summary>'
         f'<div class="build-toggle-body"><div class="guides-grid" style="margin-top:12px;">{"".join(cards_html)}</div></div>'
         f'</details>'
+        f'<p style="margin:8px 0 0;color:var(--muted);font-size:12px;line-height:1.45;">'
+        f'Need bulk server RAM for a multi-GPU or hybrid CPU/GPU host? '
+        f'<a href="/?tab=ram&amp;sub=ddr4_rdimm&amp;min=256">Browse 256GB–768GB DDR4 ECC RDIMM / LRDIMM kits →</a> '
+        f'(verify RDIMM vs LRDIMM platform support before buying).</p>'
         f'</section>'
     )
 
@@ -952,7 +956,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
     ram: {{
       unitHeader: "$/GB RAM",
       rows: [
-        {{ key: "minAmount", label: "Total Kit:", options: [["0","All"],["8","8GB+"],["16","16GB+"],["32","32GB+"],["64","64GB+"],["128","128GB+"],["256","256GB+"]] }},
+        {{ key: "minAmount", label: "Total Kit:", options: [["0","All"],["8","8GB+"],["16","16GB+"],["32","32GB+"],["64","64GB+"],["128","128GB+"],["256","256GB+"],["384","384GB+"],["512","512GB+"],["768","768GB+"]] }},
         {{ key: "stickMin", label: "Per Stick:", options: [["0","All"],["16","16GB/stick+"],["32","32GB/stick+"],["64","64GB/stick+"]] }},
         {{ key: "subcat", label: "Memory Type:", options: [["all","All"],["ddr4_rdimm","DDR4 RDIMM / LRDIMM"],["ddr4_ecc_udimm","DDR4 ECC UDIMM"],["ddr5_rdimm","DDR5 RDIMM"],["desktop_udimm","Desktop UDIMM"],["sodimm","Laptop / Mini-PC SODIMM"]] }}
       ]
@@ -1058,7 +1062,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
   function badgeClass(b) {{
     const s = b.toLowerCase();
     if (s.includes("trap")) return "trap";
-    if (s.includes("needs") || s.includes("server only") || s.includes("22110") || s.includes("shroud") || s.includes("520b") || s.includes("no fp16")) return "warn";
+    if (s.includes("needs") || s.includes("server only") || s.includes("3ds") || s.includes("22110") || s.includes("shroud") || s.includes("520b") || s.includes("no fp16")) return "warn";
     if (s.includes("brand new") || s.includes("psu included") || s.includes("ecc udimm") || s.includes("plp") || s.includes("98%") || s.includes("97%")) return "good";
     return "";
   }}

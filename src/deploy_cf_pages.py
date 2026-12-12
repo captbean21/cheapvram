@@ -3,6 +3,7 @@
 Pure-Python Cloudflare Pages Direct Upload Deployer (Zero Node/Wrangler dependency).
 Reads CF_API_TOKEN and CF_ACCOUNT_ID from ~/.config/cheapvram/cf.env (never prints secrets).
 """
+import argparse
 import base64
 import hashlib
 import json
@@ -53,24 +54,34 @@ def file_hash_32(content: bytes, ext: str) -> str:
     return h
 
 
-def ensure_project(account_id: str, token: str, project: str) -> None:
+def ensure_project(account_id: str, token: str, project: str) -> str:
     url = f"{API_BASE}/accounts/{account_id}/pages/projects/{project}"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             d = json.loads(r.read().decode("utf-8"))
-            print(f"Project '{project}' exists -> subdomain: {d['result'].get('subdomain')}")
-            return
+            res = d.get("result") or {}
+            prod_branch = res.get("production_branch") or "main"
+            print(f"Project '{project}' exists -> subdomain: {res.get('subdomain')} (production_branch={prod_branch})")
+            return prod_branch
     except urllib.error.HTTPError as e:
         if e.code != 404:
             raise RuntimeError(f"Unexpected HTTP {e.code} checking project") from None
 
     create_url = f"{API_BASE}/accounts/{account_id}/pages/projects"
     res = api_json("POST", create_url, token, {"name": project, "production_branch": "main"})
-    print(f"Created project '{project}' -> subdomain: {res['result'].get('subdomain')}")
+    prod_branch = res["result"].get("production_branch") or "main"
+    print(f"Created project '{project}' -> subdomain: {res['result'].get('subdomain')} (production_branch={prod_branch})")
+    return prod_branch
 
 
-def post_multipart_deployment(account_id: str, token: str, project: str, manifest: dict[str, str]) -> dict:
+def post_multipart_deployment(
+    account_id: str,
+    token: str,
+    project: str,
+    manifest: dict[str, str],
+    branch: str = "main",
+) -> dict:
     boundary = f"----CheapVRAMBoundary{uuid.uuid4().hex}"
     parts: list[bytes] = []
 
@@ -80,7 +91,7 @@ def post_multipart_deployment(account_id: str, token: str, project: str, manifes
         parts.append(f"{val}\r\n".encode())
 
     add_field("manifest", json.dumps(manifest))
-    add_field("branch", "main")
+    add_field("branch", branch)
     parts.append(f"--{boundary}--\r\n".encode())
     body = b"".join(parts)
 
@@ -102,7 +113,7 @@ def post_multipart_deployment(account_id: str, token: str, project: str, manifes
         raise RuntimeError(f"Deployment HTTP {e.code}: {err_body[:400]}") from None
 
 
-def main() -> None:
+def deploy(branch: str = "main", dist_dir: Path | None = None, preview: bool = False) -> dict:
     cfg = load_env(ENV_PATH) if ENV_PATH.exists() else {}
     token = os.environ.get("CF_API_TOKEN") or cfg.get("CF_API_TOKEN", "")
     account_id = os.environ.get("CF_ACCOUNT_ID") or cfg.get("CF_ACCOUNT_ID", "")
@@ -110,15 +121,20 @@ def main() -> None:
         print("Missing CF_API_TOKEN or CF_ACCOUNT_ID in cf.env", file=sys.stderr)
         sys.exit(1)
 
-    ensure_project(account_id, token, PROJECT_NAME)
+    target_dist = Path(dist_dir) if dist_dir else Path(os.environ.get("CHEAPVRAM_DIST_DIR", str(DIST)))
+    prod_branch = ensure_project(account_id, token, PROJECT_NAME)
+    if (preview or branch != "main") and branch == prod_branch:
+        raise RuntimeError(
+            f"Refusing preview deploy to branch='{branch}' because it matches production_branch='{prod_branch}'"
+        )
 
     # 1. Scan dist/
     manifest: dict[str, str] = {}
     assets_by_hash: dict[str, dict] = {}
-    for fp in sorted(DIST.rglob("*")):
+    for fp in sorted(target_dist.rglob("*")):
         if not fp.is_file():
             continue
-        rel_path = fp.relative_to(DIST)
+        rel_path = fp.relative_to(target_dist)
         if fp.name.startswith(".") or any(part.startswith(".") for part in rel_path.parts):
             continue
         rel = "/" + str(rel_path).replace("\\", "/")
@@ -158,9 +174,24 @@ def main() -> None:
     api_json("POST", f"{API_BASE}/pages/assets/upsert-hashes", jwt, {"hashes": all_hashes})
 
     # 6. Finalize deployment
-    dep = post_multipart_deployment(account_id, token, PROJECT_NAME, manifest)
+    dep = post_multipart_deployment(account_id, token, PROJECT_NAME, manifest, branch=branch)
     res = dep.get("result", {})
-    print(f"Deployed! URL: {res.get('url')} | Production: https://{PROJECT_NAME}.pages.dev")
+    mode_label = f"PREVIEW (branch={branch})" if branch != prod_branch else f"PRODUCTION (branch={branch})"
+    print(f"Deployed [{mode_label}]! ID: {res.get('id')} | URL: {res.get('url')} | Production: https://{PROJECT_NAME}.pages.dev")
+    return res
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Deploy CheapVRAM static dist/ to Cloudflare Pages.")
+    parser.add_argument("--branch", default="main", help="Target Cloudflare Pages branch (default: main)")
+    parser.add_argument("--dist-dir", default="", help="Override dist/ directory to upload")
+    parser.add_argument("--preview", action="store_true", help="Enforce non-production preview branch check")
+    args = parser.parse_args(argv)
+    deploy(
+        branch=args.branch,
+        dist_dir=Path(args.dist_dir) if args.dist_dir else None,
+        preview=args.preview,
+    )
 
 
 if __name__ == "__main__":
