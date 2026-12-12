@@ -69,12 +69,12 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
     rows = conn.execute(
-        "SELECT item_id, tab, subcat, region, slug, query, title, shipped_total, unit_amount, condition, is_trap "
+        "SELECT item_id, tab, subcat, region, slug, query, title, shipped_total, unit_amount, condition, is_trap, seller_score "
         "FROM listings WHERE audited = 0"
     ).fetchall()
 
     updated = 0
-    for item_id, tab, subcat, region, slug, query, title, total, unit_amt, condition, pre_trap in rows:
+    for item_id, tab, subcat, region, slug, query, title, total, unit_amt, condition, pre_trap, seller_score in rows:
         is_trap = 1 if (
             pre_trap
             or TRAP_REGEX.search(title)
@@ -85,6 +85,10 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
         badges: list[str] = []
         has_psu = 0
         has_ecc = 0
+
+        if seller_score is not None and seller_score < 5:
+            is_trap = 1
+            badges.insert(0, f"TRAP: Low Feedback ({seller_score})")
 
         cond_norm = (condition or "").strip().lower()
         if re.search(r"for\s+parts|not\s+working", cond_norm, re.I):

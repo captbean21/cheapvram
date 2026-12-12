@@ -7,6 +7,7 @@ Alternates sort=price (even UTC hours) and sort=newlyListed (odd UTC hours) at l
 import base64
 import datetime as dt
 import json
+import math
 import os
 import re
 import sqlite3
@@ -73,7 +74,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             has_psu INTEGER DEFAULT 0,
             has_ecc INTEGER DEFAULT 0,
             stick_gb REAL DEFAULT 0,
-            shipping_known INTEGER DEFAULT 0
+            shipping_known INTEGER DEFAULT 0,
+            seller_score INTEGER DEFAULT NULL
         )
     """)
     try:
@@ -83,6 +85,10 @@ def init_db(conn: sqlite3.Connection) -> None:
     try:
         conn.execute("ALTER TABLE listings ADD COLUMN shipping_known INTEGER DEFAULT 0")
         conn.execute("UPDATE listings SET shipping_known = 1 WHERE shipping > 0 AND shipping_known = 0")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE listings ADD COLUMN seller_score INTEGER DEFAULT NULL")
     except sqlite3.OperationalError:
         pass
     conn.execute("""
@@ -106,6 +112,28 @@ def init_db(conn: sqlite3.Connection) -> None:
         )
     """)
     conn.commit()
+
+
+def parse_seller_metrics(seller: dict | None) -> tuple[float, int | None]:
+    """Safely parse finite feedbackPercentage (default 100.0) and integer feedbackScore."""
+    s = seller or {}
+    raw_pct = s.get("feedbackPercentage")
+    pct = 100.0
+    if raw_pct not in (None, ""):
+        try:
+            val = float(raw_pct)
+            if math.isfinite(val):
+                pct = val
+        except (ValueError, TypeError):
+            pass
+    raw_score = s.get("feedbackScore")
+    score: int | None = None
+    if raw_score not in (None, ""):
+        try:
+            score = int(raw_score)
+        except (ValueError, TypeError):
+            pass
+    return pct, score
 
 
 def reserve_api_call(conn: sqlite3.Connection, daily_limit: int = DAILY_API_QUOTA_LIMIT) -> bool:
@@ -307,35 +335,50 @@ def ingest_once(
                 total = round(price + ship, 2)
                 cond = it.get("condition") or "Used"
                 cond_id = str(it.get("conditionId") or "")
-                seller_fb = float((it.get("seller") or {}).get("feedbackPercentage") or 100.0)
+                seller_fb, seller_score = parse_seller_metrics(it.get("seller"))
+                low_fb = seller_score is not None and seller_score < 5
                 pre_trap = 1 if (
                     TRAP_REGEX.search(title)
                     or (tgt["tab"] == "nodes" and NODE_TRAP_REGEX.search(title))
                     or cond_id == "7000"
                     or seller_fb < 95.0
+                    or low_fb
                 ) else 0
                 unit_amt = float(tgt["unit_amount"]) if tgt["unit_amount"] > 0 else 1.0
 
-                exists = conn.execute("SELECT 1 FROM listings WHERE item_id = ?", (item_id,)).fetchone()
-                if exists:
-                    conn.execute(
-                        "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=? WHERE item_id=?",
-                        (price, ship, ship_known, total, cond, now, aff_url, item_id),
-                    )
+                existing = conn.execute(
+                    "SELECT seller_score, is_trap FROM listings WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()
+                if existing is not None:
+                    eff_score = seller_score if seller_score is not None else existing[0]
+                    old_low = existing[0] is not None and existing[0] < 5
+                    new_low = eff_score is not None and eff_score < 5
+                    needs_reaudit = (old_low != new_low) or ((new_low or seller_fb < 95.0) and existing[1] == 0)
+                    if needs_reaudit:
+                        conn.execute(
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, audited=0 WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, item_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=? WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, item_id),
+                        )
                 else:
                     conn.execute(
                         """INSERT INTO listings (
                             item_id, tab, subcat, region, currency, model, slug, title,
                             price, shipping, shipping_known, shipped_total, unit_amount, unit_label,
                             condition, affiliate_url, query, first_seen, last_seen,
-                            audited, is_trap
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            audited, is_trap, seller_score
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             item_id, tgt["tab"], tgt["subcat"], region, cur,
                             tgt["model"], tgt["slug"], title,
                             price, ship, ship_known, total, unit_amt, tgt["unit_label"],
                             cond, aff_url, tgt["query"], now, now,
-                            0, pre_trap,
+                            0, pre_trap, seller_score,
                         ),
                     )
                     new_count += 1
