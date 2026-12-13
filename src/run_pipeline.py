@@ -588,6 +588,7 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
     )
 
     rows = []
+    rdimm_clones: dict[str, dict[tuple[float, float, float], int]] = {}
     buckets = conn.execute("SELECT DISTINCT query, region FROM listings WHERE audited = 1").fetchall()
     for query, region in buckets:
         primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
@@ -611,13 +612,13 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
                 + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
                 (query, region, cutoff_7d),
             ).fetchall()
-        base_clones: dict[tuple[float, float, float], int] = {}
+        reg_clones = rdimm_clones.setdefault(region, {})
         for br in b_rows:
             if br[1] == "ram" and br[11] == "ddr4_rdimm":
                 ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
-                if base_clones.get(ck, 0) >= 2:
+                if reg_clones.get(ck, 0) >= 2:
                     continue
-                base_clones[ck] = base_clones.get(ck, 0) + 1
+                reg_clones[ck] = reg_clones.get(ck, 0) + 1
             rows.append(br)
 
     seen_ids: set[str] = {r[0] for r in rows}
@@ -641,16 +642,17 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
                 + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 15",
                 (region, primary_cutoff),
             ).fetchall()
-            clone_counts: dict[tuple[float, float, float], int] = {}
+            reg_clones = rdimm_clones.setdefault(region, {})
             added = 0
             for br in bonus_rows:
-                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
-                if clone_counts.get(ck, 0) >= 2:
+                if br[0] in seen_ids:
                     continue
-                clone_counts[ck] = clone_counts.get(ck, 0) + 1
-                if br[0] not in seen_ids:
-                    seen_ids.add(br[0])
-                    rows.append(br)
+                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
+                if reg_clones.get(ck, 0) >= 2:
+                    continue
+                reg_clones[ck] = reg_clones.get(ck, 0) + 1
+                seen_ids.add(br[0])
+                rows.append(br)
                 added += 1
                 if added >= 5:
                     break
