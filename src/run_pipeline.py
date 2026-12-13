@@ -445,8 +445,13 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
     return updated
 
 
-def _select_hero_candidates(conn: sqlite3.Connection, cutoff_6h: str) -> list[tuple[str, float, float, float, float, str | None]]:
-    """Select top 2 US hero candidates per tab + top 2 US >=256GB DDR4 RDIMM kits using export ranking."""
+def _select_hero_candidates(
+    conn: sqlite3.Connection,
+    cutoff_6h: str,
+    medians: dict[tuple[str, str], tuple[float, int]] | None = None,
+    max_initial: int = 12,
+) -> list[tuple[str, float, float, float, float, str | None]]:
+    """Select top 2 US heroes per tab + US ddr4_rdimm + US RAM >=256GB, plus >=25% discount bargains up to max_initial."""
     candidates: list[tuple[str, float, float, float, float, str | None]] = []
     seen: set[str] = set()
     base_where = (
@@ -461,9 +466,12 @@ def _select_hero_candidates(conn: sqlite3.Connection, cutoff_6h: str) -> list[tu
         base_where + "AND tab = 'ram' " + order_sql,
         base_where + "AND tab = 'storage' " + order_sql,
         base_where + "AND tab = 'nodes' " + order_sql,
+        base_where + "AND tab = 'ram' AND subcat = 'ddr4_rdimm' " + order_sql,
         base_where + "AND tab = 'ram' AND unit_amount >= 256 " + order_sql,
     ]
     for sql_tail in buckets:
+        if len(candidates) >= max_initial:
+            break
         rows = conn.execute(
             "SELECT item_id, price, shipping, shipped_total, unit_amount, stick_gb, availability_checked_at " + sql_tail,
             (cutoff_6h,),
@@ -478,9 +486,38 @@ def _select_hero_candidates(conn: sqlite3.Connection, cutoff_6h: str) -> list[tu
             if item_id not in seen:
                 seen.add(item_id)
                 candidates.append((item_id, float(price), float(ship), float(shipped_total), float(unit_amount), avail_chk))
+                if len(candidates) >= max_initial:
+                    break
             picked += 1
             if picked >= 2:
                 break
+
+    if len(candidates) < max_initial and medians:
+        stale_cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=60)).isoformat()
+        disc_rows = conn.execute(
+            "SELECT item_id, slug, price, shipping, shipped_total, unit_amount, last_seen, availability_checked_at "
+            + base_where,
+            (cutoff_6h,),
+        ).fetchall()
+        bargains: list[tuple[float, int, float, str, float, float, float, float, str | None]] = []
+        for item_id, slug, price, ship, shipped_total, unit_amount, last_seen_ts, avail_chk in disc_rows:
+            if item_id in seen:
+                continue
+            unit_med, sample_n = medians.get((slug, "US"), (0.0, 0))
+            if sample_n < 10 or unit_med <= 0:
+                continue
+            u_price = float(shipped_total) / max(float(unit_amount), 0.01)
+            disc_pct = (unit_med - u_price) / unit_med
+            if disc_pct >= 0.25:
+                is_stale = 1 if (last_seen_ts and last_seen_ts < stale_cutoff) else 0
+                bargains.append((disc_pct, is_stale, float(shipped_total), item_id, float(price), float(ship), float(shipped_total), float(unit_amount), avail_chk))
+        bargains.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
+        for _dp, _st, _tot, item_id, price, ship, shipped_total, unit_amount, avail_chk in bargains:
+            if len(candidates) >= max_initial:
+                break
+            seen.add(item_id)
+            candidates.append((item_id, price, ship, shipped_total, unit_amount, avail_chk))
+
     return candidates
 
 
@@ -490,6 +527,7 @@ def verify_hero_listings(
     max_checks: int = 15,
     cooldown_minutes: int = 45,
     fetcher=None,
+    medians: dict[tuple[str, str], tuple[float, int]] | None = None,
 ) -> dict[str, int]:
     """Verify live availability of top US hero listings via Browse getItem within bounded budget."""
     stats = {"checked": 0, "ended": 0, "updated": 0, "unknown": 0}
@@ -497,6 +535,8 @@ def verify_hero_listings(
         return stats
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
+    if medians is None:
+        medians = compute_30d_medians(conn)
 
     token: str | None = None
     if fetcher is None:
@@ -517,7 +557,7 @@ def verify_hero_listings(
     auth_errors = 0
 
     while stats["checked"] < max_checks:
-        candidates = _select_hero_candidates(conn, cutoff_6h)
+        candidates = _select_hero_candidates(conn, cutoff_6h, medians=medians)
         progressed = False
         for item_id, old_price, old_ship, old_total, _u_amt, avail_chk in candidates:
             if stats["checked"] >= max_checks:
@@ -893,7 +933,7 @@ def main() -> None:
 
         hero_stats = {"checked": 0, "ended": 0, "updated": 0, "unknown": 0}
         if not args.skip_ingest and ebay_id and ebay_sec:
-            hero_stats = verify_hero_listings(ebay_id, ebay_sec)
+            hero_stats = verify_hero_listings(ebay_id, ebay_sec, medians=medians)
 
         snaps = record_daily_snapshot()
         exported = export_listings_json(medians)

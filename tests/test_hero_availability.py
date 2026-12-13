@@ -187,6 +187,69 @@ class TestHeroAvailability(unittest.TestCase):
                 ebay_ingest.DB_PATH = orig_ingest_db
                 run_pipeline.DB_PATH = orig_pipe_db
 
+    def test_rdimm_leader_and_discount_fill_capped_at_12(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "test.db"
+            orig_ingest_db = ebay_ingest.DB_PATH
+            orig_pipe_db = run_pipeline.DB_PATH
+            try:
+                ebay_ingest.DB_PATH = db_file
+                run_pipeline.DB_PATH = db_file
+                conn = sqlite3.connect(db_file)
+                init_db(conn)
+                now = dt.datetime.now(dt.timezone.utc)
+                now_iso = now.isoformat()
+                stale_iso = (now - dt.timedelta(minutes=90)).isoformat()
+                cutoff_6h = (now - dt.timedelta(hours=6)).isoformat()
+
+                rows = [
+                    # Cheap SO-DIMMs hold overall US RAM #1/#2
+                    ("v1|so1|0", "ram", "sodimm", "US", "USD", "32GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "32GB SODIMM", 55.0, 0.0, 55.0, 32.0, "GB", "Used", "https://example.com/so1", "DDR4 SODIMM 32GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 16.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    ("v1|so2|0", "ram", "sodimm", "US", "USD", "16GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "16GB SODIMM", 30.0, 0.0, 30.0, 16.0, "GB", "Used", "https://example.com/so2", "DDR4 SODIMM 16GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 8.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # #1 US ddr4_rdimm (128GB at $2.17/GB) -> NOT top-2 overall RAM and NOT >=256GB, must still be picked!
+                    ("v1|rd128|0", "ram", "ddr4_rdimm", "US", "USD", "128GB DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory", "128GB 2x64GB RDIMM", 278.0, 0.0, 278.0, 128.0, "GB", "Used", "https://example.com/rd128", "DDR4 ECC RDIMM 128GB", now_iso, stale_iso, 1, 0, "[]", "", 0, 1, 64.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # Extreme bargain GPU (>=25% below median with sample_n >= 10)
+                    ("v1|gpu_b1|0", "gpus", "server", "US", "USD", "Tesla P40", "nvidia-tesla-p40", "P40 Bargain", 120.0, 0.0, 120.0, 24.0, "GB", "Used", "https://example.com/gb1", "Tesla P40", now_iso, stale_iso, 1, 0, "[]", "", 0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # Noisy median bargain (sample_n = 3 < 10) -> must be ignored!
+                    ("v1|noisy|0", "gpus", "consumer", "US", "USD", "RTX 3090", "nvidia-rtx-3090", "3090 Noisy", 240.0, 0.0, 240.0, 24.0, "GB", "Used", "https://example.com/n1", "RTX 3090", now_iso, stale_iso, 1, 0, "[]", "", 0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None),
+                ]
+                # Add extra >=25% bargains so we verify max_initial=12 cap
+                for i in range(15):
+                    rows.append((
+                        f"v1|extra{i}|0", "gpus", "server", "US", "USD", "Tesla P40", "nvidia-tesla-p40",
+                        f"P40 Extra {i}", 130.0 + i, 0.0, 130.0 + i, 24.0, "GB", "Used",
+                        f"https://example.com/e{i}", "Tesla P40", now_iso, stale_iso, 1, 0, "[]", "",
+                        0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None,
+                    ))
+                conn.executemany(
+                    """INSERT INTO listings (
+                        item_id, tab, subcat, region, currency, model, slug, title,
+                        price, shipping, shipped_total, unit_amount, unit_label, condition,
+                        affiliate_url, query, first_seen, last_seen, audited, is_trap,
+                        badges_json, ai_note, has_psu, has_ecc, stick_gb, shipping_known,
+                        seller_score, ingest_trap, is_variation, is_ended, ended_at,
+                        ended_reason, availability_checked_at, last_confirmed_live_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                conn.commit()
+
+                medians = {
+                    ("nvidia-tesla-p40", "US"): (10.0, 50),  # $240 med; $120-$145 is 40-50% below median
+                    ("nvidia-rtx-3090", "US"): (30.0, 3),    # sample_n < 10 -> ignored
+                }
+                cands = run_pipeline._select_hero_candidates(conn, cutoff_6h, medians=medians, max_initial=12)
+                cand_ids = [c[0] for c in cands]
+                self.assertLessEqual(len(cand_ids), 12)
+                self.assertIn("v1|rd128|0", cand_ids)
+                self.assertIn("v1|gpu_b1|0", cand_ids)
+                self.assertNotIn("v1|noisy|0", cand_ids)
+                conn.close()
+            finally:
+                ebay_ingest.DB_PATH = orig_ingest_db
+                run_pipeline.DB_PATH = orig_pipe_db
+
     def test_mixed_ram_256gb_hero_bucket_and_replacement(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -237,6 +300,69 @@ class TestHeroAvailability(unittest.TestCase):
                 self.assertIn("v1|rd512|0", calls)
                 self.assertEqual(stats["ended"], 1)
                 self.assertLessEqual(stats["checked"], 15)
+            finally:
+                ebay_ingest.DB_PATH = orig_ingest_db
+                run_pipeline.DB_PATH = orig_pipe_db
+
+    def test_rdimm_leader_and_discount_fill_capped_at_12(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "test.db"
+            orig_ingest_db = ebay_ingest.DB_PATH
+            orig_pipe_db = run_pipeline.DB_PATH
+            try:
+                ebay_ingest.DB_PATH = db_file
+                run_pipeline.DB_PATH = db_file
+                conn = sqlite3.connect(db_file)
+                init_db(conn)
+                now = dt.datetime.now(dt.timezone.utc)
+                now_iso = now.isoformat()
+                stale_iso = (now - dt.timedelta(minutes=90)).isoformat()
+                cutoff_6h = (now - dt.timedelta(hours=6)).isoformat()
+
+                rows = [
+                    # Cheap SO-DIMMs hold overall US RAM #1/#2
+                    ("v1|so1|0", "ram", "sodimm", "US", "USD", "32GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "32GB SODIMM", 55.0, 0.0, 55.0, 32.0, "GB", "Used", "https://example.com/so1", "DDR4 SODIMM 32GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 16.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    ("v1|so2|0", "ram", "sodimm", "US", "USD", "16GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "16GB SODIMM", 30.0, 0.0, 30.0, 16.0, "GB", "Used", "https://example.com/so2", "DDR4 SODIMM 16GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 8.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # #1 US ddr4_rdimm (128GB at $2.17/GB) -> NOT top-2 overall RAM and NOT >=256GB, must still be picked!
+                    ("v1|rd128|0", "ram", "ddr4_rdimm", "US", "USD", "128GB DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory", "128GB 2x64GB RDIMM", 278.0, 0.0, 278.0, 128.0, "GB", "Used", "https://example.com/rd128", "DDR4 ECC RDIMM 128GB", now_iso, stale_iso, 1, 0, "[]", "", 0, 1, 64.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # Extreme bargain GPU (>=25% below median with sample_n >= 10)
+                    ("v1|gpu_b1|0", "gpus", "server", "US", "USD", "Tesla P40", "nvidia-tesla-p40", "P40 Bargain", 120.0, 0.0, 120.0, 24.0, "GB", "Used", "https://example.com/gb1", "Tesla P40", now_iso, stale_iso, 1, 0, "[]", "", 0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None),
+                    # Noisy median bargain (sample_n = 3 < 10) -> must be ignored!
+                    ("v1|noisy|0", "gpus", "consumer", "US", "USD", "RTX 3090", "nvidia-rtx-3090", "3090 Noisy", 240.0, 0.0, 240.0, 24.0, "GB", "Used", "https://example.com/n1", "RTX 3090", now_iso, stale_iso, 1, 0, "[]", "", 0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None),
+                ]
+                # Add extra >=25% bargains so we verify max_initial=12 cap
+                for i in range(15):
+                    rows.append((
+                        f"v1|extra{i}|0", "gpus", "server", "US", "USD", "Tesla P40", "nvidia-tesla-p40",
+                        f"P40 Extra {i}", 130.0 + i, 0.0, 130.0 + i, 24.0, "GB", "Used",
+                        f"https://example.com/e{i}", "Tesla P40", now_iso, stale_iso, 1, 0, "[]", "",
+                        0, 0, 0.0, 1, 100, 0, 0, 0, None, None, None, None,
+                    ))
+                conn.executemany(
+                    """INSERT INTO listings (
+                        item_id, tab, subcat, region, currency, model, slug, title,
+                        price, shipping, shipped_total, unit_amount, unit_label, condition,
+                        affiliate_url, query, first_seen, last_seen, audited, is_trap,
+                        badges_json, ai_note, has_psu, has_ecc, stick_gb, shipping_known,
+                        seller_score, ingest_trap, is_variation, is_ended, ended_at,
+                        ended_reason, availability_checked_at, last_confirmed_live_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                conn.commit()
+
+                medians = {
+                    ("nvidia-tesla-p40", "US"): (10.0, 50),  # $240 med; $120-$145 is 40-50% below median
+                    ("nvidia-rtx-3090", "US"): (30.0, 3),    # sample_n < 10 -> ignored
+                }
+                cands = run_pipeline._select_hero_candidates(conn, cutoff_6h, medians=medians, max_initial=12)
+                cand_ids = [c[0] for c in cands]
+                self.assertLessEqual(len(cand_ids), 12)
+                self.assertIn("v1|rd128|0", cand_ids)
+                self.assertIn("v1|gpu_b1|0", cand_ids)
+                self.assertNotIn("v1|noisy|0", cand_ids)
+                conn.close()
             finally:
                 ebay_ingest.DB_PATH = orig_ingest_db
                 run_pipeline.DB_PATH = orig_pipe_db
