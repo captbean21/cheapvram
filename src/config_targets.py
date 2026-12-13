@@ -429,6 +429,8 @@ SLUG_SPECS = {
 
     # --- RAM ---
     "ddr4-ecc-udimm-server-memory": {
+        "guide_title": "DDR4 ECC UDIMM Server Memory",
+        "schema_type": "CollectionPage",
         "short_note": "Unbuffered ECC UDIMM (288-pin) · For Xeon E-2100/2200/2300, Ryzen Pro & C246/W480/B550",
         "specs": [
             ("Memory Type", "DDR4 Unbuffered ECC (ECC UDIMM, 288-pin)"),
@@ -439,6 +441,8 @@ SLUG_SPECS = {
         "summary": "Unbuffered ECC UDIMMs cost more per GB than Registered RDIMMs because entry towers (Dell T340, Xeon-E, and Ryzen ECC homelabs) electrically require Unbuffered ECC and will refuse to POST with cheap server RDIMMs. Always verify 'Unbuffered / UDIMM' and avoid Non-ECC desktop sticks.",
     },
     "ddr4-ecc-rdimm-server-memory": {
+        "guide_title": "DDR4 ECC RDIMM Server Memory",
+        "schema_type": "CollectionPage",
         "short_note": "Registered ECC RDIMM · Server/Workstation ONLY (Xeon Scalable, Xeon-W, EPYC — won't boot in Ryzen/Core)",
         "specs": [
             ("Memory Type", "DDR4 Registered ECC (RDIMM, 288-pin)"),
@@ -449,6 +453,7 @@ SLUG_SPECS = {
         "summary": "Enterprise DDR4 Registered RDIMMs offer the lowest $/GB RAM on the secondary market for high-memory MoE LLM hosts (Qwen3-30B-A3B, Qwen3-Next-80B-A3B, DeepSeek MoE). Will NOT boot in consumer desktop motherboards or Xeon-E entry servers.",
     },
     "ddr5-ecc-rdimm-server-memory": {
+        "schema_type": "CollectionPage",
         "short_note": "DDR5 Registered ECC RDIMM · For EPYC Genoa/Turin (SP5), Xeon Sapphire/Emerald Rapids & Xeon W-2400/3400",
         "specs": [
             ("Memory Type", "DDR5 Registered ECC RDIMM (EC8 / EC4)"),
@@ -459,6 +464,8 @@ SLUG_SPECS = {
         "summary": "DDR5 Registered RDIMMs are physically keyed differently from consumer DDR5 UDIMMs and only fit workstation/server sockets (SP5, WRX90, W790, LGA4677). Across 8 to 12 channels, DDR5 RDIMM rigs achieve 300–460+ GB/s of CPU RAM bandwidth for massive MoE models.",
     },
     "ddr4-sodimm-16gb-32gb": {
+        "guide_title": "DDR4 Laptop & Mini-PC SODIMM",
+        "schema_type": "CollectionPage",
         "short_note": "260-pin DDR4 Laptop / Mini-PC SODIMM · Fits Lenovo Tiny, Dell Micro, HP Mini & ThinkPads",
         "specs": [
             ("Form Factor", "260-pin DDR4 SO-DIMM (1.2V Non-ECC)"),
@@ -469,6 +476,8 @@ SLUG_SPECS = {
         "summary": "Standard 260-pin laptop/Mini-PC memory for upgrading 1L Proxmox cluster nodes and Ryzen APU boxes. Running two matched sticks in dual-channel doubles memory bandwidth—critical if sharing system RAM with an integrated Radeon GPU.",
     },
     "ddr4-desktop-udimm": {
+        "guide_title": "DDR4 Desktop UDIMM Memory",
+        "schema_type": "CollectionPage",
         "short_note": "288-pin Non-ECC DDR4 Desktop UDIMM · Standard AM4 / LGA1200 / LGA1700 DDR4 boards",
         "specs": [
             ("Form Factor", "288-pin DDR4 Unbuffered Non-ECC UDIMM"),
@@ -519,6 +528,8 @@ SLUG_SPECS = {
         "summary": "Breaks the 24GB consumer VRAM ceiling with 32GB of 512-bit GDDR7 at 1,792 GB/s and native Blackwell FP4 compute—nearly 2x the memory bandwidth of an RTX 3090.",
     },
     "ddr5-sodimm-32gb-64gb": {
+        "guide_title": "DDR5 Laptop & Mini-PC SODIMM",
+        "schema_type": "CollectionPage",
         "short_note": "262-pin DDR5 Laptop / Mini-PC SODIMM · Fits Ryzen 7040/8840/AI Mini-PCs & Core Ultra",
         "specs": [
             ("Form Factor", "262-pin DDR5 SO-DIMM (4800–5600 MT/s)"),
@@ -531,6 +542,8 @@ SLUG_SPECS = {
 
     # --- Storage ---
     "2-5-sas-enterprise-drives": {
+        "guide_title": '2.5" SAS Enterprise Drives (SSD & 10K HDD)',
+        "schema_type": "CollectionPage",
         "short_note": "12Gb/s 2.5\" SFF SAS · Requires SAS HBA (LSI 9300-8i) · Check 512e/4Kn vs 520b NetApp sector size",
         "specs": [
             ("Interface", "SAS 12Gb/s (SFF-8680) — NOT compatible with SATA ports/cables"),
@@ -541,6 +554,8 @@ SLUG_SPECS = {
         "summary": "Decommissioned 2.5\" SAS enterprise SSDs boast massive write endurance (3–10 DWPD) and power-loss protection (PLP) for Proxmox ZFS/Ceph pools at a fraction of consumer SATA prices. Requires a SAS HBA controller and 15mm SFF bay clearance.",
     },
     "3-5-sas-enterprise-hdd": {
+        "guide_title": '3.5" SAS Enterprise HDD',
+        "schema_type": "CollectionPage",
         "short_note": "12Gb/s 3.5\" LFF SAS Enterprise HDD · Requires SAS HBA / Backplane (will NOT plug into SATA)",
         "specs": [
             ("Interface", "SAS 12Gb/s — Requires SAS HBA + SFF-8087/8643 breakout or SAS backplane"),
@@ -551,6 +566,7 @@ SLUG_SPECS = {
         "summary": "Used 3.5\" SAS enterprise hard drives consistently undercut SATA equivalents by 20–40% per TB because consumer PCs can't plug them into motherboard SATA headers. Drop a $25 LSI IT-mode SAS HBA into your NAS and unlock cheap helium datacenter storage.",
     },
     "u2-enterprise-nvme-ssd": {
+        "schema_type": "CollectionPage",
         "short_note": "2.5\" U.2 (SFF-8639) PCIe x4 NVMe · Enterprise PLP · Needs U.2 backplane or M.2/PCIe adapter",
         "specs": [
             ("Interface", "U.2 (SFF-8639) PCIe Gen3/Gen4 x4 NVMe"),
@@ -571,6 +587,8 @@ SLUG_SPECS = {
         "summary": "Enterprise M.2 drives like the Samsung PM983 pack hardware power-loss protection onto an M.2 stick, making them safe for ZFS/Proxmox duty where consumer QLC drives wear out fast. Check that your motherboard or PCIe M.2 adapter supports 110mm (22110) standoffs.",
     },
     "3-5-sata-enterprise-hdd": {
+        "guide_title": '3.5" SATA Enterprise HDD',
+        "schema_type": "CollectionPage",
         "short_note": "6Gb/s 3.5\" SATA Enterprise HDD · Plug-and-play w/ standard SATA ports (watch PWDIS 3.3V pin on some PSUs)",
         "specs": [
             ("Interface", "SATA III 6Gb/s (standard SATA data + power)"),
@@ -593,6 +611,8 @@ SLUG_SPECS = {
 
     # --- Systems & Servers ---
     "lenovo-thinkcentre-m720q-tiny": {
+        "guide_title": "Lenovo ThinkCentre M720q / M920q Tiny",
+        "schema_type": "CollectionPage",
         "short_note": "1L Tiny PC (8th/9th Gen Intel · up to 64GB DDR4 SODIMM) · Has internal PCIe x8/x16 riser slot!",
         "specs": [
             ("Chassis", "1-Liter Tiny (35W/65W LGA1151 8th/9th Gen Intel Core)"),
@@ -623,6 +643,7 @@ SLUG_SPECS = {
         "summary": "The HP EliteDesk 800 G5 Mini stands out among 1L Mini-PCs by offering TWO M.2 NVMe slots alongside a 2.5\" bay and HP's modular Flex IO port, allowing mirrored NVMe boot/VM storage in a 1-liter footprint.",
     },
     "hp-z4-g4-workstation": {
+        "guide_title": "HP Z4 G4 Xeon Workstation",
         "short_note": "Quad-Channel DDR4 RDIMM Xeon-W Tower · 2x PCIe x16 + 1000W PSU option · Quiet MoE & Multi-GPU host",
         "specs": [
             ("CPU & Memory", "Intel Xeon W-2100/2200 · Quad-Channel DDR4 ECC RDIMM (~85 GB/s CPU RAM bw)"),
@@ -633,6 +654,7 @@ SLUG_SPECS = {
         "summary": "Workstation towers like the HP Z4 G4 accept dirt-cheap DDR4 Registered RDIMMs across 4 memory channels (~85 GB/s CPU bandwidth for MoE models), provide full CPU PCIe lanes for dual GPUs, and run dramatically quieter than 1U/2U rack servers.",
     },
     "dell-precision-5820-workstation": {
+        "guide_title": "Dell Precision 5820 Xeon Workstation",
         "short_note": "Quad-Channel DDR4 RDIMM Xeon-W Tower · Up to 950W PSU + front hot-swap bays · Dual-GPU & MoE ready",
         "specs": [
             ("CPU & Memory", "Intel Xeon W-2100/2200 · 8x DIMM slots (Quad-Channel DDR4 ECC RDIMM up to 512GB)"),
@@ -653,6 +675,7 @@ SLUG_SPECS = {
         "summary": "Rock-solid 8-bay 3.5\" homelab NAS/Proxmox tower with full iDRAC9 remote KVM and quiet fans. Supports up to 128GB (4x32GB) of DDR4 ECC UDIMM on current BIOS—enough to serve quantized MoE models like Qwen3-Next-80B-A3B alongside ZFS storage.",
     },
     "dell-poweredge-r740-server": {
+        "guide_title": "Dell PowerEdge R740 2U Server",
         "short_note": "2U Dual-Xeon Scalable Rack Server · 6-Ch DDR4 RDIMM per socket (~250 GB/s dual-CPU) + multi-GPU bays",
         "specs": [
             ("CPU & Memory", "Dual Xeon Scalable (1st/2nd Gen) · 24x DDR4 RDIMM/LRDIMM slots (12-Ch total)"),
@@ -663,6 +686,7 @@ SLUG_SPECS = {
         "summary": "2U enterprise workhorse engineered specifically for passive datacenter GPUs (Tesla P40, P100, V100, MI50) and massive DDR4 RDIMM pools (256GB–1.5TB) with iDRAC9 enterprise management.",
     },
     "hp-dl380-gen10-server": {
+        "guide_title": "HP ProLiant DL380 Gen10 2U Server",
         "short_note": "2U Dual-Xeon Scalable Rack Server · 24x DDR4 RDIMM slots (12-Ch total) + iLO 5 management",
         "specs": [
             ("CPU & Memory", "Dual Xeon Scalable (Gen 1/2) · 24x DDR4 RDIMM/LRDIMM slots"),
@@ -673,6 +697,7 @@ SLUG_SPECS = {
         "summary": "HPE's flagship 2U dual-socket server with 12 total DDR4 channels across two CPUs, cheap RDIMM compatibility, and high-static-pressure cooling capable of cooling passive Tesla/Instinct cards.",
     },
     "mac-studio-unified-memory-ai": {
+        "guide_title": "Apple Mac Studio Unified Memory",
         "short_note": "Apple Silicon Unified Memory (400–800 GB/s M1/M2/M3 Max & Ultra) · Silent ~30–90W large-LLM box",
         "specs": [
             ("Unified Bandwidth", "400 GB/s (Max) to 800+ GB/s (Ultra) shared directly with GPU cores"),

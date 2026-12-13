@@ -1465,9 +1465,14 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
 """
 
 
+def resolve_guide_title(slug: str, fallback_model: str) -> str:
+    """Return canonical guide title from SLUG_SPECS or fall back to the model name."""
+    return SLUG_SPECS.get(slug, {}).get("guide_title") or fallback_model
+
+
 def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links: list[tuple[str, str, str]]) -> str:
     clean = [x for x in group if not x.get("is_trap")] or group
-    title_model = clean[0]["model"]
+    title_model = resolve_guide_title(slug, clean[0]["model"])
     tab = clean[0]["tab"]
     spec_info = SLUG_SPECS.get(slug, {})
     summary_text = spec_info.get(
@@ -1475,8 +1480,9 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
         f"Live shipped eBay price benchmarks and deterministic spec checks for {title_model} across US, AU, and UK.",
     )
     specs_list = spec_info.get("specs", [])
+    page_url = f"{SITE_URL}/guides/{slug}/"
 
-    # Single-currency AggregateOffer (prefer US -> UK -> AU so currencies never mix in Schema.org)
+    # Single-currency AggregateOffer (prefer US -> DE -> UK -> AU so currencies never mix in Schema.org)
     by_reg: dict[str, list[dict]] = {}
     for x in clean:
         by_reg.setdefault(x.get("region", "US"), []).append(x)
@@ -1486,19 +1492,28 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
     high_price = max(x["shipped_total"] for x in schema_group)
     schema_currency = schema_group[0]["currency"]
 
-    schema = {
-        "@context": "https://schema.org",
-        "@type": "Product",
-        "name": title_model,
-        "description": summary_text,
-        "offers": {
-            "@type": "AggregateOffer",
-            "lowPrice": f"{low_price:.2f}",
-            "highPrice": f"{high_price:.2f}",
-            "priceCurrency": schema_currency,
-            "offerCount": len(schema_group),
-        },
-    }
+    if spec_info.get("schema_type") == "CollectionPage":
+        schema = {
+            "@context": "https://schema.org",
+            "@type": "CollectionPage",
+            "name": title_model,
+            "description": summary_text,
+            "url": page_url,
+        }
+    else:
+        schema = {
+            "@context": "https://schema.org",
+            "@type": "Product",
+            "name": title_model,
+            "description": summary_text,
+            "offers": {
+                "@type": "AggregateOffer",
+                "lowPrice": f"{low_price:.2f}",
+                "highPrice": f"{high_price:.2f}",
+                "priceCurrency": schema_currency,
+                "offerCount": len(schema_group),
+            },
+        }
 
     specs_html = ""
     if specs_list:
@@ -1547,7 +1562,6 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
     if bw:
         og_title += f" · {bw} GB/s"
 
-    page_url = f"{SITE_URL}/guides/{slug}/"
     bc_schema = breadcrumb_schema(title_model, page_url)
     related_html = ""
     if related_links:
@@ -1791,7 +1805,7 @@ def main() -> None:
         best = min(us_grp, key=lambda x: x["unit_shipped"])
         guides_meta.append({
             "slug": slug,
-            "title": grp[0]["model"],
+            "title": resolve_guide_title(slug, grp[0]["model"]),
             "tab": grp[0]["tab"],
             "count": len(grp),
             "best_unit": f"{best['currency_symbol']}{best['unit_shipped']:.2f}/{best['unit_label']}",
