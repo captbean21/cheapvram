@@ -89,13 +89,30 @@ RAM_LOT_QTY = re.compile(
     r"\b(?:lot\s+of|qty\.?|quantity|pack\s+of|set\s+of)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:pcs|pieces|sticks|modules|dimms)\b",
     re.I,
 )
+RAM_DDR3_GEN = re.compile(r"\b(?:DDR3L?|PC\s*3L?)(?:\b|[-/])", re.I)
+RAM_DDR4_EXPLICIT = re.compile(r"\bDDR4\b", re.I)
+RAM_PC4_GEN = re.compile(r"\bPC\s*4(?:\b|[-/])", re.I)
+RAM_DDR5_GEN = re.compile(r"\bDDR5\b", re.I)
+
+
+def is_wrong_ram_gen(title: str, slug: str = "") -> str | None:
+    """Return wrong-generation trap label if a DDR4/DDR5 listing title advertises an older generation."""
+    if slug.startswith("ddr4-") and RAM_DDR3_GEN.search(title):
+        return "TRAP: Wrong Gen (DDR3)"
+    if slug.startswith("ddr5-") and (
+        RAM_DDR3_GEN.search(title)
+        or RAM_DDR4_EXPLICIT.search(title)
+        or (RAM_PC4_GEN.search(title) and not RAM_DDR5_GEN.search(title))
+    ):
+        return "TRAP: Wrong Gen (DDR3/4)"
+    return None
 
 
 def _has_mult_prefix(title: str, start: int) -> bool:
     return bool(re.search(r"\d\s*[xX×]\s*$", title[:start]))
 
 
-def parse_ram_spec(title: str, subcat: str, base_unit: float) -> dict:
+def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") -> dict:
     """Reconcile RAM capacity, kit breakdown, memory type (RDIMM/LRDIMM/ECC/3DS), and traps."""
     trap_reasons: list[str] = []
     is_trap = False
@@ -107,6 +124,11 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float) -> dict:
     if ("ecc" in subcat or "rdimm" in subcat) and is_non_ecc:
         is_trap = True
         trap_reasons.append("TRAP: Non-ECC")
+
+    wrong_gen = is_wrong_ram_gen(title, slug)
+    if wrong_gen:
+        is_trap = True
+        trap_reasons.append(wrong_gen)
 
     clean_for_type = re.sub(r"\b(?:not|non)[-\s]+(?:lrdimm|rdimm)\b", " ", title, flags=re.I)
     has_lrdimm = bool(re.search(r"\bLRDIMM\b", clean_for_type, re.I))
@@ -338,7 +360,7 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
             elif slug.startswith("amd-instinct-mi50"):
                 badges.append("ROCm / Vulkan")
         elif tab == "ram":
-            ram_res = parse_ram_spec(title, subcat, amt)
+            ram_res = parse_ram_spec(title, subcat, amt, slug=slug)
             amt = ram_res["unit_amount"]
             stick_gb = ram_res["stick_gb"]
             has_ecc = ram_res["has_ecc"]
@@ -439,7 +461,7 @@ def _select_hero_candidates(conn: sqlite3.Connection, cutoff_6h: str) -> list[tu
         base_where + "AND tab = 'ram' " + order_sql,
         base_where + "AND tab = 'storage' " + order_sql,
         base_where + "AND tab = 'nodes' " + order_sql,
-        base_where + "AND tab = 'ram' AND subcat = 'ddr4_rdimm' AND unit_amount >= 256 " + order_sql,
+        base_where + "AND tab = 'ram' AND unit_amount >= 256 " + order_sql,
     ]
     for sql_tail in buckets:
         rows = conn.execute(

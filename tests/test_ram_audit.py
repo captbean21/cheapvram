@@ -244,6 +244,42 @@ class TestRamSpecParser(unittest.TestCase):
                 run_pipeline.DB_PATH = orig_pipe_db
                 run_pipeline.LISTINGS_JSON = orig_pipe_json
 
+    def test_wrong_gen_ram_traps(self):
+        # DDR3/PC3L in ddr4-* slugs -> TRAP: Wrong Gen (DDR3)
+        for title in [
+            "SK Hynix 16GB (2x8GB) - 2Rx8 PC3L-12800S -11-13-F3 Laptop RAM",
+            "Samsung 16GB 2Rx4 PC 3L-10600R-09-11-E2-D3 M393B2G70BH0-YH9Q8",
+            "***LOT of 6 Mixed Brands 48GB (6x8GB) DDR4 /DDR3 SODIMM Ram.",
+        ]:
+            res = parse_ram_spec(title, "sodimm", 16.0, slug="ddr4-sodimm-16gb-32gb")
+            self.assertTrue(res["is_trap"], title)
+            self.assertIn("TRAP: Wrong Gen (DDR3)", res["trap_reasons"])
+
+        # DDR3, DDR4+DDR5, PC4-only in ddr5-* -> TRAP: Wrong Gen (DDR3/4)
+        for title in [
+            "Kingston 8GB DDR3L Laptop RAM 2x4GB",
+            "Mixed DDR4 and DDR5 32GB (2x16GB) Kit",
+            "Samsung 32GB (2x16GB) PC4-25600 SODIMM",
+        ]:
+            res = parse_ram_spec(title, "sodimm", 32.0, slug="ddr5-sodimm-32gb-64gb")
+            self.assertTrue(res["is_trap"], title)
+            self.assertIn("TRAP: Wrong Gen (DDR3/4)", res["trap_reasons"])
+
+        # Mushkin real DDR5-4800 with seller typo "(PC4 38400)" -> MUST stay clean
+        mushkin = parse_ram_spec(
+            "Mushkin Redline 64GB (2x32GB) 262-Pin DDR5 4800 (PC4 38400) MRA5S480FFFD32GX2",
+            "sodimm",
+            64.0,
+            slug="ddr5-sodimm-32gb-64gb",
+        )
+        self.assertFalse(mushkin["is_trap"])
+        self.assertEqual(mushkin["unit_amount"], 64.0)
+        self.assertEqual(mushkin["stick_gb"], 32.0)
+
+        # 3-arg legacy caller compatibility
+        legacy = parse_ram_spec("Micron 16GB DDR4-2666 RDIMM", "ddr4_rdimm", 16.0)
+        self.assertFalse(legacy["is_trap"])
+
 
 if __name__ == "__main__":
     unittest.main()

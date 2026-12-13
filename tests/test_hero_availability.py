@@ -186,7 +186,60 @@ class TestHeroAvailability(unittest.TestCase):
             finally:
                 ebay_ingest.DB_PATH = orig_ingest_db
                 run_pipeline.DB_PATH = orig_pipe_db
-                run_pipeline.LISTINGS_JSON = orig_pipe_json
+
+    def test_mixed_ram_256gb_hero_bucket_and_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "test.db"
+            orig_ingest_db = ebay_ingest.DB_PATH
+            orig_pipe_db = run_pipeline.DB_PATH
+            try:
+                ebay_ingest.DB_PATH = db_file
+                run_pipeline.DB_PATH = db_file
+                conn = sqlite3.connect(db_file)
+                init_db(conn)
+                now = dt.datetime.now(dt.timezone.utc)
+                now_iso = now.isoformat()
+                old_chk = (now - dt.timedelta(minutes=60)).isoformat()
+                rows = [
+                    # Top 2 overall US RAM (<256GB)
+                    ("v1|ram1|0", "ram", "sodimm", "US", "USD", "32GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "32GB SODIMM", 55.0, 0.0, 55.0, 32.0, "GB", "Used", "https://example.com/r1", "DDR4 SODIMM 32GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 16.0, 1, 100, 0, 0, 0, None, None, old_chk, None),
+                    ("v1|ram2|0", "ram", "sodimm", "US", "USD", "16GB DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "16GB SODIMM", 30.0, 0.0, 30.0, 16.0, "GB", "Used", "https://example.com/r2", "DDR4 SODIMM 16GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 8.0, 1, 100, 0, 0, 0, None, None, old_chk, None),
+                    # >=256GB mixed subcategories: sodimm 352GB ($2.71/GB) beats rdimm 256GB ($3.19/GB) and rdimm 512GB ($3.50/GB)
+                    ("v1|sod352|0", "ram", "sodimm", "US", "USD", "DDR4 SODIMM", "ddr4-sodimm-16gb-32gb", "352GB SODIMM Lot", 955.61, 0.0, 955.61, 352.0, "GB", "Used", "https://example.com/s352", "DDR4 SODIMM 16GB", now_iso, now_iso, 1, 0, "[]", "", 0, 0, 16.0, 1, 100, 0, 0, 0, None, None, old_chk, None),
+                    ("v1|rd256|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory", "256GB RDIMM", 816.27, 0.0, 816.27, 256.0, "GB", "Used", "https://example.com/rd256", "DDR4 ECC RDIMM", now_iso, now_iso, 1, 0, "[]", "", 0, 1, 32.0, 1, 100, 0, 0, 0, None, None, old_chk, None),
+                    ("v1|rd512|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory", "512GB RDIMM", 1792.0, 0.0, 1792.0, 512.0, "GB", "Used", "https://example.com/rd512", "DDR4 ECC RDIMM", now_iso, now_iso, 1, 0, "[]", "", 0, 1, 64.0, 1, 100, 0, 0, 0, None, None, old_chk, None),
+                ]
+                conn.executemany(
+                    """INSERT INTO listings (
+                        item_id, tab, subcat, region, currency, model, slug, title,
+                        price, shipping, shipped_total, unit_amount, unit_label, condition,
+                        affiliate_url, query, first_seen, last_seen, audited, is_trap,
+                        badges_json, ai_note, has_psu, has_ecc, stick_gb, shipping_known,
+                        seller_score, ingest_trap, is_variation, is_ended, ended_at,
+                        ended_reason, availability_checked_at, last_confirmed_live_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                conn.commit()
+                conn.close()
+
+                calls = []
+                def fake_fetcher(item_id, _conn):
+                    calls.append(item_id)
+                    if item_id == "v1|sod352|0":
+                        return {"state": "ended", "reason": "item_end_date"}
+                    return {"state": "live", "price": None, "shipping": None}
+
+                stats = verify_hero_listings("", "", max_checks=15, cooldown_minutes=45, fetcher=fake_fetcher)
+                self.assertIn("v1|sod352|0", calls)
+                self.assertIn("v1|rd256|0", calls)
+                self.assertIn("v1|rd512|0", calls)
+                self.assertEqual(stats["ended"], 1)
+                self.assertLessEqual(stats["checked"], 15)
+            finally:
+                ebay_ingest.DB_PATH = orig_ingest_db
+                run_pipeline.DB_PATH = orig_pipe_db
 
 
 if __name__ == "__main__":
