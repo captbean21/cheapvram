@@ -725,7 +725,7 @@ def _badge_class_py(b: str) -> str:
     s = b.lower()
     if "trap" in s:
         return "trap"
-    if any(k in s for k in ("needs", "server only", "22110", "shroud", "520b", "no fp16")):
+    if any(k in s for k in ("needs", "server only", "3ds", "engineering sample", "22110", "shroud", "520b", "no fp16")):
         return "warn"
     if any(k in s for k in ("brand new", "psu included", "ecc udimm", "plp", "98%", "97%")):
         return "good"
@@ -1066,7 +1066,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
   function badgeClass(b) {{
     const s = b.toLowerCase();
     if (s.includes("trap")) return "trap";
-    if (s.includes("needs") || s.includes("server only") || s.includes("3ds") || s.includes("22110") || s.includes("shroud") || s.includes("520b") || s.includes("no fp16")) return "warn";
+    if (s.includes("needs") || s.includes("server only") || s.includes("3ds") || s.includes("engineering sample") || s.includes("22110") || s.includes("shroud") || s.includes("520b") || s.includes("no fp16")) return "warn";
     if (s.includes("brand new") || s.includes("psu included") || s.includes("ecc udimm") || s.includes("plp") || s.includes("98%") || s.includes("97%")) return "good";
     return "";
   }}
@@ -1534,7 +1534,7 @@ def build_guide_page(slug: str, group: list[dict], built_ts: str, related_links:
               <td class="mono"><strong>{html.escape(x['currency_symbol'])}{x['shipped_total']:.2f}</strong></td>
               <td>
                 <a href="{html.escape(x['url'])}" target="_blank" rel="nofollow sponsored noopener"><strong>{html.escape(x['title'])}</strong></a>
-                <div>{" ".join(f'<span class="badge">{html.escape(b)}</span>' for b in (x.get('badges') or []))}</div>
+                <div>{" ".join(f'<span class="badge {cls}">{html.escape(b)}</span>' if (cls := _badge_class_py(str(b))) else f'<span class="badge">{html.escape(b)}</span>' for b in (x.get('badges') or []))}</div>
               </td>
               <td><a class="buy-btn" href="{html.escape(x['url'])}" target="_blank" rel="nofollow sponsored noopener">View on eBay ↗</a></td>
             </tr>"""

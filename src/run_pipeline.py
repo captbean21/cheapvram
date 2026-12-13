@@ -154,7 +154,7 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") ->
     mem_type_badge = ""
     cap_badge = ""
 
-    is_non_ecc = bool(re.search(r"\bnon[- ]?ecc\b|\bno[- ]?ecc\b", title, re.I))
+    is_non_ecc = bool(re.search(r"\bnone?[-\s\u2010-\u2015]?ecc\b|\bno[-\s\u2010-\u2015]?ecc\b", title, re.I))
     if ("ecc" in subcat or "rdimm" in subcat) and is_non_ecc:
         is_trap = True
         trap_reasons.append("TRAP: Non-ECC")
@@ -164,14 +164,30 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") ->
         is_trap = True
         trap_reasons.append(wrong_gen)
 
-    clean_for_type = re.sub(r"\b(?:not|non)[-\s]+(?:lrdimm|rdimm)\b", " ", title, flags=re.I)
+    clean_for_type = re.sub(
+        r"\b(?:not|non)[-\s\u2010-\u2015]+(?:lrdimm|rdimm|registered|pc[345]l?-\d{4,5}[a-z]?(?:-[rl][a-z0-9]*)?)\b",
+        " ",
+        title,
+        flags=re.I,
+    )
     has_lrdimm = bool(re.search(r"\bLRDIMM\b", clean_for_type, re.I))
     has_rdimm = bool(re.search(r"\bRDIMM\b", clean_for_type, re.I))
+    has_registered = bool(re.search(r"\bregistered\b", clean_for_type, re.I))
+    has_pc_rl = bool(
+        re.search(
+            r"\bPC[345]L?-\d{5}[RL]\b|\bPC[345]L?-\d{4}[A-Z]?-[RL][A-Z0-9]*\b",
+            clean_for_type,
+            re.I,
+        )
+    )
     if has_lrdimm and has_rdimm:
         is_trap = True
         trap_reasons.append("TRAP: Contradictory Spec")
 
-    if has_lrdimm:
+    if "udimm" in subcat and (has_lrdimm or has_rdimm or has_registered or has_pc_rl):
+        is_trap = True
+        trap_reasons.append("TRAP: Registered (RDIMM/LRDIMM)")
+    elif has_lrdimm:
         mem_type_badge = "LRDIMM (Server Only!)"
         has_ecc = 1
     elif "rdimm" in subcat or has_rdimm:
@@ -182,6 +198,15 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") ->
         has_ecc = 1
 
     is_3ds = bool(re.search(r"\b3DS\b|\b[248]S[24]Rx\d+\b", title, re.I))
+    clean_es = re.sub(
+        r"\b(?:not|non)[-\s\u2010-\u2015]+(?:eng\.?|engineering)[-\s\u2010-\u2015]+samples?\b",
+        " ",
+        title,
+        flags=re.I,
+    )
+    is_eng_sample = bool(
+        re.search(r"\b(?:eng\.?|engineering)[-\s\u2010-\u2015]+samples?\b", clean_es, re.I)
+    )
 
     # Collect kit spans (NxMGB, MGBxN, and unitless parenthesized N x M)
     kit_matches: list[tuple[int, int, int, int]] = []
@@ -329,6 +354,7 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") ->
         "trap_reasons": list(dict.fromkeys(trap_reasons)),
         "mem_type_badge": mem_type_badge,
         "is_3ds": is_3ds,
+        "is_eng_sample": is_eng_sample,
         "cap_badge": cap_badge,
         "has_ecc": has_ecc,
     }
@@ -407,6 +433,8 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
                 badges.append(ram_res["mem_type_badge"])
             if ram_res["is_3ds"]:
                 badges.append("3DS")
+            if ram_res.get("is_eng_sample"):
+                badges.append("Engineering Sample")
             if ram_res["cap_badge"]:
                 badges.append(ram_res["cap_badge"])
         elif tab == "storage":

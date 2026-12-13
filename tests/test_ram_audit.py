@@ -11,10 +11,11 @@ SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import build_site
 import deploy_cf_pages
 import ebay_ingest
 import run_pipeline
-from run_pipeline import export_listings_json, parse_ram_spec
+from run_pipeline import deterministic_audit, export_listings_json, parse_ram_spec
 
 
 class TestRamSpecParser(unittest.TestCase):
@@ -279,6 +280,148 @@ class TestRamSpecParser(unittest.TestCase):
         # 3-arg legacy caller compatibility
         legacy = parse_ram_spec("Micron 16GB DDR4-2666 RDIMM", "ddr4_rdimm", 16.0)
         self.assertFalse(legacy["is_trap"])
+
+    def test_none_ecc_and_unicode_hyphen_traps(self):
+        r_none = parse_ram_spec(
+            "A-Tech 16GB DDR4 2133 MHz None ECC UDIMM PC4-17000 (PC4-2133P) 2Rx8",
+            "ddr4_ecc_udimm",
+            16.0,
+        )
+        self.assertTrue(r_none["is_trap"])
+        self.assertIn("TRAP: Non-ECC", r_none["trap_reasons"])
+        self.assertEqual(r_none["mem_type_badge"], "")
+
+        r_uni = parse_ram_spec("A-Tech 16GB DDR4 non\u2011ECC UDIMM", "ddr4_ecc_udimm", 16.0)
+        self.assertTrue(r_uni["is_trap"])
+        self.assertIn("TRAP: Non-ECC", r_uni["trap_reasons"])
+
+        r_sodimm = parse_ram_spec("32GB (2x16GB) DDR4 None ECC SODIMM", "sodimm", 32.0)
+        self.assertFalse(r_sodimm["is_trap"])
+
+    def test_registered_and_lrdimm_in_udimm_traps(self):
+        traps = [
+            ("ddr4_ecc_udimm", "Generic 32GB 2Rx4 PC4-19200R DDR4 PC4-2400T ECC UDIMM"),
+            ("ddr4_ecc_udimm", "Kingston 16GB DDR4 PC4-2400T-R ECC UDIMM"),
+            ("ddr4_ecc_udimm", "Samsung 32GB DDR4 ECC Registered Memory"),
+            ("desktop_udimm", "Micron 64GB DDR4-3200 LRDIMM Server Memory"),
+            ("desktop_udimm", "Samsung 32GB DDR4 RDIMM PC4-2133P"),
+        ]
+        for subcat, title in traps:
+            res = parse_ram_spec(title, subcat, 32.0)
+            self.assertTrue(res["is_trap"], f"Expected trap for {subcat}: {title}")
+            self.assertIn("TRAP: Registered (RDIMM/LRDIMM)", res["trap_reasons"])
+            self.assertEqual(res["mem_type_badge"], "")
+
+        clean = [
+            ("ddr4_ecc_udimm", "16GB DDR4-2400T ECC UDIMM Not RDIMM non\u2011registered"),
+            ("desktop_udimm", "32GB (2x16GB) DDR4-3200 Desktop UDIMM non\u2011rdimm not PC4-19200R"),
+        ]
+        for subcat, title in clean:
+            res = parse_ram_spec(title, subcat, 16.0)
+            self.assertFalse(res["is_trap"], f"Expected clean for {subcat}: {title}")
+
+    def test_engineering_sample_warn_badge_and_parity(self):
+        r_es = parse_ram_spec(
+            "Micron 64GB DDR5 6400 RDIMM ENG SAMPLE MTC40F2046S1RC64BDY 2Rx4 ECC",
+            "ddr5_rdimm",
+            64.0,
+        )
+        self.assertFalse(r_es["is_trap"])
+        self.assertTrue(r_es["is_eng_sample"])
+
+        r_es2 = parse_ram_spec("64GB DDR5 Engineering-Sample RDIMM", "ddr5_rdimm", 64.0)
+        self.assertTrue(r_es2["is_eng_sample"])
+
+        r_not_es = parse_ram_spec("64GB DDR5 RDIMM not engineering sample", "ddr5_rdimm", 64.0)
+        self.assertFalse(r_not_es["is_eng_sample"])
+
+        self.assertEqual(build_site._badge_class_py("Engineering Sample"), "warn")
+        self.assertEqual(build_site._badge_class_py("3DS"), "warn")
+        bs_src = (SRC_DIR / "build_site.py").read_text(encoding="utf-8")
+        self.assertIn('s.includes("engineering sample")', bs_src)
+
+    def test_reaudit_preserves_independent_traps_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "test.db"
+            orig_ingest_db = ebay_ingest.DB_PATH
+            orig_pipe_db = run_pipeline.DB_PATH
+            try:
+                ebay_ingest.DB_PATH = db_file
+                run_pipeline.DB_PATH = db_file
+                conn = sqlite3.connect(db_file)
+                ebay_ingest.init_db(conn)
+                now = dt.datetime.now(dt.timezone.utc).isoformat()
+                rows = [
+                    # ingest_trap=1
+                    ("v1|itrap|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM",
+                     "ddr4-ecc-rdimm-server-memory", "32GB DDR4 ECC RDIMM", 60.0, 0.0, 60.0,
+                     32.0, "GB", "Used", "https://example.com/1", "DDR4 ECC RDIMM", now, now,
+                     0, 0, "[]", "", 0, 1, 32.0, 1, 100, 1, 0),
+                    # is_variation=1
+                    ("v1|mvar|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM",
+                     "ddr4-ecc-rdimm-server-memory", "32GB DDR4 ECC RDIMM", 60.0, 0.0, 60.0,
+                     32.0, "GB", "Used", "https://example.com/2", "DDR4 ECC RDIMM", now, now,
+                     0, 0, "[]", "", 0, 1, 32.0, 1, 100, 0, 1),
+                    # seller_score=3 (<5)
+                    ("v1|lowfb|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM",
+                     "ddr4-ecc-rdimm-server-memory", "32GB DDR4 ECC RDIMM", 60.0, 0.0, 60.0,
+                     32.0, "GB", "Used", "https://example.com/3", "DDR4 ECC RDIMM", now, now,
+                     0, 0, "[]", "", 0, 1, 32.0, 1, 3, 0, 0),
+                    # For Parts condition
+                    ("v1|parts|0", "ram", "ddr4_rdimm", "US", "USD", "DDR4 ECC RDIMM",
+                     "ddr4-ecc-rdimm-server-memory", "32GB DDR4 ECC RDIMM", 60.0, 0.0, 60.0,
+                     32.0, "GB", "For parts or not working", "https://example.com/4", "DDR4 ECC RDIMM",
+                     now, now, 0, 0, "[]", "", 0, 1, 32.0, 1, 100, 0, 0),
+                    # ENG SAMPLE clean row
+                    ("v1|es1|0", "ram", "ddr5_rdimm", "US", "USD", "64GB DDR5 ECC RDIMM",
+                     "ddr5-ecc-rdimm-server-memory", "Micron 64GB DDR5 6400 RDIMM ENG SAMPLE",
+                     1299.99, 0.0, 1299.99, 64.0, "GB", "Used", "https://example.com/5",
+                     "DDR5 ECC RDIMM 64GB", now, now, 0, 0, "[]", "", 0, 1, 64.0, 1, 100, 0, 0),
+                ]
+                conn.executemany(
+                    """INSERT INTO listings (
+                        item_id, tab, subcat, region, currency, model, slug, title,
+                        price, shipping, shipped_total, unit_amount, unit_label, condition,
+                        affiliate_url, query, first_seen, last_seen, audited, is_trap,
+                        badges_json, ai_note, has_psu, has_ecc, stick_gb, shipping_known,
+                        seller_score, ingest_trap, is_variation
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                conn.commit()
+                conn.close()
+
+                deterministic_audit({})
+                c2 = sqlite3.connect(db_file)
+                snap1 = c2.execute(
+                    "SELECT item_id, is_trap, badges_json FROM listings ORDER BY item_id"
+                ).fetchall()
+                c2.execute("UPDATE listings SET audited = 0")
+                c2.commit()
+                c2.close()
+
+                deterministic_audit({})
+                c3 = sqlite3.connect(db_file)
+                snap2 = c3.execute(
+                    "SELECT item_id, is_trap, badges_json FROM listings ORDER BY item_id"
+                ).fetchall()
+                c3.close()
+
+                self.assertEqual(snap1, snap2)
+                by_id = {r[0]: (r[1], json.loads(r[2])) for r in snap2}
+                self.assertEqual(by_id["v1|itrap|0"][0], 1)
+                self.assertEqual(by_id["v1|mvar|0"][0], 1)
+                self.assertIn("TRAP: Multi-Variant", by_id["v1|mvar|0"][1])
+                self.assertEqual(by_id["v1|lowfb|0"][0], 1)
+                self.assertIn("TRAP: Low Feedback (3)", by_id["v1|lowfb|0"][1])
+                self.assertEqual(by_id["v1|parts|0"][0], 1)
+                self.assertIn("TRAP: For Parts", by_id["v1|parts|0"][1])
+                self.assertEqual(by_id["v1|es1|0"][0], 0)
+                self.assertIn("Engineering Sample", by_id["v1|es1|0"][1])
+            finally:
+                ebay_ingest.DB_PATH = orig_ingest_db
+                run_pipeline.DB_PATH = orig_pipe_db
 
 
 if __name__ == "__main__":
