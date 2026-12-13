@@ -690,6 +690,8 @@ def enrich_items(raw_items: list[dict]) -> list[dict]:
         item["pct_below_median"] = round(((med - total) / med) * 100, 1) if med > 0 else 0.0
         item["bandwidth_gbs"] = int(item.get("bandwidth_gbs") or spec_info.get("bandwidth_gbs", 0) or 0)
         item["stick_gb"] = float(item.get("stick_gb") or 0)
+        raw_seen = item.get("seen_ts")
+        item["seen_ts"] = int(raw_seen) if isinstance(raw_seen, (int, float)) and raw_seen > 0 else None
         if not item.get("ai_note") or str(item.get("ai_note", "")).startswith("Deterministic spec check"):
             item["ai_note"] = spec_info.get("short_note", "")
         enriched.append(item)
@@ -702,6 +704,7 @@ FRONTEND_KEYS = (
     "unit_amount", "unit_label", "unit_shipped", "unit_base", "shipped_total",
     "median_30d", "median_n", "pct_below_median",
     "subcat", "badges", "ai_note", "bandwidth_gbs", "stick_gb", "is_trap",
+    "seen_ts",
 )
 
 
@@ -888,6 +891,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
     </noscript>
 
     <div id="data-status" class="disclosure-bar" style="margin-top:10px;">Loading live filters across US / AU / DE / UK… (showing top US GPU deals preview)</div>
+    <div style="margin:6px 0 4px;font-size:11.5px;color:var(--muted);">Hourly eBay snapshots — hot deals move fast (top US deals checked live each hour).</div>
 
     <div class="table-wrap">
       <table>
@@ -1257,13 +1261,19 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
       }}
 
       const noteHtml = it.ai_note ? `<div class="ai-note">${{esc(it.ai_note)}}</div>` : "";
+      let seenNote = "";
+      if (typeof it.seen_ts === "number" && Number.isFinite(it.seen_ts) && it.seen_ts > 0) {{
+        const ageMin = Math.max(0, Math.floor((Date.now() - it.seen_ts * 1000) / 60000));
+        const ageStr = ageMin < 1 ? "<1m" : (ageMin < 60 ? `${{ageMin}}m` : (ageMin < 2880 ? `${{Math.floor(ageMin / 60)}}h` : `${{Math.floor(ageMin / 1440)}}d`));
+        seenNote = `<div style="color:var(--muted);font-size:10.5px;">Seen ${{ageStr}} ago</div>`;
+      }}
 
       return `<tr class="${{it.is_trap ? 'trap-row' : ''}}">
         <td class="unit-price">${{esc(it.currency_symbol)}}${{u}}<span style="color:var(--muted);font-weight:400;font-size:11px;">/${{esc(it.unit_label)}}</span></td>
         <td class="mono"><strong>${{esc(it.currency_symbol)}}${{p}}</strong><div style="color:var(--muted);font-size:11px;">${{esc(shipNote)}}</div></td>
         <td>${{medBadge}}</td>
         <td class="mono">${{specCell}}</td>
-        <td class="mono">${{esc(it.region)}}</td>
+        <td class="mono">${{esc(it.region)}}${{seenNote}}</td>
         <td>
           <div><a href="${{esc(it.url)}}" target="_blank" rel="nofollow sponsored noopener"><strong>${{esc(it.title)}}</strong></a></div>
           <div>${{badges}} <a href="/guides/${{esc(it.slug)}}/" style="font-size:11.5px;margin-left:4px;">[${{esc(it.model)}} specs &amp; guide]</a></div>
@@ -1286,6 +1296,7 @@ def build_index_html(items: list[dict], guides: list[dict], built_ts: str, data_
       if (typeof it[reqNum[i]] !== "number" || !Number.isFinite(it[reqNum[i]])) return false;
     }}
     if (it.badges != null && !Array.isArray(it.badges)) return false;
+    if (it.seen_ts != null && (typeof it.seen_ts !== "number" || !Number.isFinite(it.seen_ts) || it.seen_ts <= 0)) return false;
     return true;
   }}
 

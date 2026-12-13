@@ -77,32 +77,40 @@ def init_db(conn: sqlite3.Connection) -> None:
             shipping_known INTEGER DEFAULT 0,
             seller_score INTEGER DEFAULT NULL,
             ingest_trap INTEGER DEFAULT 0,
-            is_variation INTEGER DEFAULT 0
+            is_variation INTEGER DEFAULT 0,
+            is_ended INTEGER DEFAULT 0,
+            ended_at TEXT DEFAULT NULL,
+            ended_reason TEXT DEFAULT NULL,
+            availability_checked_at TEXT DEFAULT NULL,
+            last_confirmed_live_at TEXT DEFAULT NULL
         )
     """)
-    try:
-        conn.execute("ALTER TABLE listings ADD COLUMN stick_gb REAL DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE listings ADD COLUMN shipping_known INTEGER DEFAULT 0")
-        conn.execute("UPDATE listings SET shipping_known = 1 WHERE shipping > 0 AND shipping_known = 0")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE listings ADD COLUMN seller_score INTEGER DEFAULT NULL")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE listings ADD COLUMN ingest_trap INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute("ALTER TABLE listings ADD COLUMN is_variation INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
+    col_defs = (
+        ("stick_gb", "REAL DEFAULT 0"),
+        ("shipping_known", "INTEGER DEFAULT 0"),
+        ("seller_score", "INTEGER DEFAULT NULL"),
+        ("ingest_trap", "INTEGER DEFAULT 0"),
+        ("is_variation", "INTEGER DEFAULT 0"),
+        ("is_ended", "INTEGER DEFAULT 0"),
+        ("ended_at", "TEXT DEFAULT NULL"),
+        ("ended_reason", "TEXT DEFAULT NULL"),
+        ("availability_checked_at", "TEXT DEFAULT NULL"),
+        ("last_confirmed_live_at", "TEXT DEFAULT NULL"),
+    )
+    for col_name, col_type in col_defs:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE listings ADD COLUMN {col_name} {col_type}")
+            if col_name == "shipping_known":
+                conn.execute("UPDATE listings SET shipping_known = 1 WHERE shipping > 0 AND shipping_known = 0")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS api_quota (
+            day_utc TEXT PRIMARY KEY,
+            calls INTEGER NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS hero_quota (
             day_utc TEXT PRIMARY KEY,
             calls INTEGER NOT NULL
         )
@@ -166,6 +174,157 @@ def reserve_api_call(conn: sqlite3.Connection, daily_limit: int = DAILY_API_QUOT
         except sqlite3.Error:
             pass
         return False
+
+
+def reserve_hero_call(
+    conn: sqlite3.Connection,
+    daily_hero_limit: int = 360,
+    daily_total_limit: int = DAILY_API_QUOTA_LIMIT,
+) -> bool:
+    """Atomically reserve 1 call from BOTH hero_quota and api_quota. Fails closed on denial."""
+    day_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    try:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT OR IGNORE INTO hero_quota (day_utc, calls) VALUES (?, 0)", (day_utc,))
+        conn.execute("INSERT OR IGNORE INTO api_quota (day_utc, calls) VALUES (?, 0)", (day_utc,))
+        cur_hero = conn.execute(
+            "UPDATE hero_quota SET calls = calls + 1 WHERE day_utc = ? AND calls < ?",
+            (day_utc, daily_hero_limit),
+        )
+        cur_api = conn.execute(
+            "UPDATE api_quota SET calls = calls + 1 WHERE day_utc = ? AND calls < ?",
+            (day_utc, daily_total_limit),
+        )
+        if cur_hero.rowcount == 1 and cur_api.rowcount == 1:
+            conn.commit()
+            return True
+        conn.rollback()
+        return False
+    except sqlite3.Error as e:
+        print(f"[ERROR] Hero quota guard failed closed: {e}")
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return False
+
+
+def _parse_iso_utc(ts: str | None) -> dt.datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        norm = ts.strip()
+        if norm.endswith("Z"):
+            norm = norm[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(norm)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def classify_item_availability(
+    http_status: int,
+    payload: dict | None,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Classify eBay Browse getItem response into live / ended / unknown / rate_limited / auth_error."""
+    now_utc = now_dt or dt.datetime.now(dt.timezone.utc)
+    if http_status == 429:
+        return {"state": "rate_limited"}
+    if http_status in (401, 403):
+        return {"state": "auth_error"}
+    if http_status == 404:
+        errors = payload.get("errors", []) if isinstance(payload, dict) else []
+        if isinstance(errors, list) and any(
+            isinstance(e, dict) and str(e.get("errorId")) == "11001" for e in errors
+        ):
+            return {"state": "ended", "reason": "not_found_11001"}
+        return {"state": "unknown", "reason": "http_404_generic"}
+    if http_status != 200 or not isinstance(payload, dict):
+        return {"state": "unknown"}
+
+    end_dt = _parse_iso_utc(payload.get("itemEndDate"))
+    if end_dt is not None and end_dt <= now_utc:
+        return {"state": "ended", "reason": "item_end_date"}
+
+    avails = payload.get("estimatedAvailabilities")
+    if isinstance(avails, list) and len(avails) > 0:
+        statuses = [a.get("estimatedAvailabilityStatus") for a in avails if isinstance(a, dict)]
+        if len(statuses) == len(avails) and all(s == "OUT_OF_STOCK" for s in statuses):
+            return {"state": "ended", "reason": "out_of_stock"}
+        if any(s in ("IN_STOCK", "LIMITED_STOCK") for s in statuses):
+            new_price: float | None = None
+            p_obj = payload.get("price")
+            if isinstance(p_obj, dict) and p_obj.get("currency") == "USD" and p_obj.get("value") is not None:
+                try:
+                    val = float(p_obj["value"])
+                    if math.isfinite(val) and val > 0:
+                        new_price = round(val, 2)
+                except (ValueError, TypeError):
+                    pass
+
+            new_ship: float | None = None
+            ship_opts = payload.get("shippingOptions")
+            if isinstance(ship_opts, list):
+                for opt in ship_opts:
+                    if not isinstance(opt, dict):
+                        continue
+                    sc = opt.get("shippingCost")
+                    if isinstance(sc, dict) and sc.get("currency") == "USD" and sc.get("value") is not None:
+                        try:
+                            sval = float(sc["value"])
+                            if math.isfinite(sval) and sval >= 0:
+                                new_ship = round(sval, 2)
+                                break
+                        except (ValueError, TypeError):
+                            pass
+
+            return {"state": "live", "price": new_price, "shipping": new_ship}
+
+    return {"state": "unknown"}
+
+
+def fetch_item_availability(
+    token: str,
+    item_id: str,
+    conn: sqlite3.Connection,
+    marketplace_id: str = "EBAY_US",
+    zip_code: str = "10001",
+    daily_hero_limit: int = 360,
+    daily_total_limit: int = DAILY_API_QUOTA_LIMIT,
+) -> dict:
+    """Reserve quota and call full Browse getItem for a single listing."""
+    if not reserve_hero_call(conn, daily_hero_limit=daily_hero_limit, daily_total_limit=daily_total_limit):
+        return {"state": "quota_denied"}
+
+    encoded_id = urllib.parse.quote(item_id, safe="")
+    url = f"https://api.ebay.com/buy/browse/v1/item/{encoded_id}"
+    loc = f"country=US,zip={zip_code}" if zip_code else "country=US"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-EBAY-C-MARKETPLACE-ID": marketplace_id,
+        "X-EBAY-C-ENDUSERCTX": f"contextualLocation={urllib.parse.quote(loc, safe='')}",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = json.loads(r.read().decode("utf-8"))
+            return classify_item_availability(r.status, body)
+    except urllib.error.HTTPError as e:
+        payload = None
+        try:
+            raw = e.read().decode("utf-8", errors="ignore")
+            if raw:
+                payload = json.loads(raw)
+        except Exception:
+            payload = None
+        return classify_item_availability(e.code, payload)
+    except Exception:
+        return {"state": "unknown"}
 
 
 def get_ebay_oauth_token(client_id: str, client_secret: str) -> str:
@@ -325,6 +484,7 @@ def ingest_once(
             if items is None:
                 quota_hit = True
                 break
+            fetch_ts = dt.datetime.now(dt.timezone.utc).isoformat()
             for it in items:
                 item_id = it.get("itemId")
                 title = (it.get("title") or "").strip()
@@ -361,7 +521,7 @@ def ingest_once(
                 unit_amt = float(tgt["unit_amount"]) if tgt["unit_amount"] > 0 else 1.0
 
                 existing = conn.execute(
-                    "SELECT seller_score, is_trap, ingest_trap, is_variation FROM listings WHERE item_id = ?",
+                    "SELECT seller_score, is_trap, ingest_trap, is_variation, is_ended, ended_at FROM listings WHERE item_id = ?",
                     (item_id,),
                 ).fetchone()
                 if existing is not None:
@@ -370,6 +530,10 @@ def ingest_once(
                     new_low = eff_score is not None and eff_score < 5
                     old_ingest_trap = int(existing[2] or 0)
                     old_is_var = int(existing[3] or 0)
+                    old_ended_at = existing[5]
+                    clear_ended = (old_ended_at is None) or (fetch_ts > old_ended_at)
+                    new_ended = 0 if clear_ended else int(existing[4] or 0)
+                    new_ended_at = None if clear_ended else old_ended_at
                     needs_reaudit = (
                         (old_low != new_low)
                         or (old_ingest_trap != ingest_trap)
@@ -378,13 +542,13 @@ def ingest_once(
                     )
                     if needs_reaudit:
                         conn.execute(
-                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=?, audited=0 WHERE item_id=?",
-                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, item_id),
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=?, is_ended=?, ended_at=?, ended_reason=CASE WHEN ? = 1 THEN NULL ELSE ended_reason END, audited=0 WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, new_ended, new_ended_at, 1 if clear_ended else 0, item_id),
                         )
                     else:
                         conn.execute(
-                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=? WHERE item_id=?",
-                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, item_id),
+                            "UPDATE listings SET price=?, shipping=?, shipping_known=?, shipped_total=?, condition=?, last_seen=?, affiliate_url=?, seller_score=?, ingest_trap=?, is_variation=?, is_ended=?, ended_at=?, ended_reason=CASE WHEN ? = 1 THEN NULL ELSE ended_reason END WHERE item_id=?",
+                            (price, ship, ship_known, total, cond, now, aff_url, eff_score, ingest_trap, is_var, new_ended, new_ended_at, 1 if clear_ended else 0, item_id),
                         )
                 else:
                     conn.execute(

@@ -22,7 +22,17 @@ from pathlib import Path
 from build_site import main as build_site_main
 from config_targets import SLUG_SPECS, TARGETS
 from deploy_cf_pages import deploy as deploy_cf_pages, load_env
-from ebay_ingest import DB_PATH, NODE_TRAP_REGEX, TRAP_REGEX, compute_30d_medians, ingest_once, init_db
+from ebay_ingest import (
+    DB_PATH,
+    NODE_TRAP_REGEX,
+    TRAP_REGEX,
+    _parse_iso_utc,
+    compute_30d_medians,
+    fetch_item_availability,
+    get_ebay_oauth_token,
+    ingest_once,
+    init_db,
+)
 from llm_auditor import audit_pending
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -413,6 +423,154 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
     return updated
 
 
+def _select_hero_candidates(conn: sqlite3.Connection, cutoff_6h: str) -> list[tuple[str, float, float, float, float, str | None]]:
+    """Select top 2 US hero candidates per tab + top 2 US >=256GB DDR4 RDIMM kits using export ranking."""
+    candidates: list[tuple[str, float, float, float, float, str | None]] = []
+    seen: set[str] = set()
+    base_where = (
+        "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 "
+        "AND region = 'US' AND last_seen >= ? "
+        "AND shipped_total IS NOT NULL AND unit_amount IS NOT NULL AND unit_amount > 0 "
+    )
+    order_sql = "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 12"
+
+    buckets: list[str] = [
+        base_where + "AND tab = 'gpus' " + order_sql,
+        base_where + "AND tab = 'ram' " + order_sql,
+        base_where + "AND tab = 'storage' " + order_sql,
+        base_where + "AND tab = 'nodes' " + order_sql,
+        base_where + "AND tab = 'ram' AND subcat = 'ddr4_rdimm' AND unit_amount >= 256 " + order_sql,
+    ]
+    for sql_tail in buckets:
+        rows = conn.execute(
+            "SELECT item_id, price, shipping, shipped_total, unit_amount, stick_gb, availability_checked_at " + sql_tail,
+            (cutoff_6h,),
+        ).fetchall()
+        clone_counts: dict[tuple[float, float, float], int] = {}
+        picked = 0
+        for item_id, price, ship, shipped_total, unit_amount, stick_gb, avail_chk in rows:
+            ck = (float(unit_amount or 0), float(stick_gb or 0), round(float(shipped_total or 0), 2))
+            if clone_counts.get(ck, 0) >= 2:
+                continue
+            clone_counts[ck] = clone_counts.get(ck, 0) + 1
+            if item_id not in seen:
+                seen.add(item_id)
+                candidates.append((item_id, float(price), float(ship), float(shipped_total), float(unit_amount), avail_chk))
+            picked += 1
+            if picked >= 2:
+                break
+    return candidates
+
+
+def verify_hero_listings(
+    client_id: str,
+    client_secret: str,
+    max_checks: int = 15,
+    cooldown_minutes: int = 45,
+    fetcher=None,
+) -> dict[str, int]:
+    """Verify live availability of top US hero listings via Browse getItem within bounded budget."""
+    stats = {"checked": 0, "ended": 0, "updated": 0, "unknown": 0}
+    if not DB_PATH.exists() or max_checks <= 0:
+        return stats
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    init_db(conn)
+
+    token: str | None = None
+    if fetcher is None:
+        if not client_id or not client_secret:
+            conn.close()
+            return stats
+        try:
+            token = get_ebay_oauth_token(client_id, client_secret)
+        except Exception as e:
+            print(f"[WARN] Hero OAuth failed (non-fatal): {e}")
+            conn.close()
+            return stats
+
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    cutoff_6h = (now_dt - dt.timedelta(hours=6)).isoformat()
+    cooldown_td = dt.timedelta(minutes=cooldown_minutes)
+    checked_this_run: set[str] = set()
+    auth_errors = 0
+
+    while stats["checked"] < max_checks:
+        candidates = _select_hero_candidates(conn, cutoff_6h)
+        progressed = False
+        for item_id, old_price, old_ship, old_total, _u_amt, avail_chk in candidates:
+            if stats["checked"] >= max_checks:
+                break
+            if item_id in checked_this_run:
+                continue
+            chk_dt = _parse_iso_utc(avail_chk)
+            if chk_dt is not None and (now_dt - chk_dt) < cooldown_td:
+                continue
+
+            checked_this_run.add(item_id)
+            res = (
+                fetcher(item_id, conn)
+                if fetcher is not None
+                else fetch_item_availability(token or "", item_id, conn)
+            )
+            state = res.get("state", "unknown")
+            if state in ("quota_denied", "rate_limited"):
+                conn.close()
+                return stats
+            if state == "auth_error":
+                auth_errors += 1
+                stats["checked"] += 1
+                stats["unknown"] += 1
+                if auth_errors >= 2:
+                    conn.close()
+                    return stats
+                continue
+
+            auth_errors = 0
+            stats["checked"] += 1
+            now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+            if state == "ended":
+                conn.execute(
+                    "UPDATE listings SET is_ended=1, ended_at=?, ended_reason=?, availability_checked_at=? WHERE item_id=?",
+                    (now_iso, res.get("reason", "unavailable"), now_iso, item_id),
+                )
+                conn.commit()
+                stats["ended"] += 1
+                progressed = True
+                break
+            elif state == "live":
+                new_price = res.get("price") if res.get("price") is not None else old_price
+                if res.get("shipping") is not None:
+                    new_ship = float(res["shipping"])
+                    ship_known_sql = ", shipping_known=1"
+                else:
+                    new_ship = old_ship
+                    ship_known_sql = ""
+                new_total = round(float(new_price) + float(new_ship), 2)
+                conn.execute(
+                    f"UPDATE listings SET price=?, shipping=?, shipped_total=?, is_ended=0, ended_at=NULL, ended_reason=NULL, availability_checked_at=?, last_confirmed_live_at=?{ship_known_sql} WHERE item_id=?",
+                    (float(new_price), float(new_ship), new_total, now_iso, now_iso, item_id),
+                )
+                conn.commit()
+                if abs(new_total - old_total) > 0.01:
+                    stats["updated"] += 1
+                    if new_total > old_total:
+                        progressed = True
+                        break
+            else:
+                conn.execute(
+                    "UPDATE listings SET availability_checked_at=? WHERE item_id=?",
+                    (now_iso, item_id),
+                )
+                conn.commit()
+                stats["unknown"] += 1
+        if not progressed:
+            break
+
+    conn.close()
+    return stats
+
+
 def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> int:
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     init_db(conn)
@@ -425,7 +583,8 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
     cols = (
         "SELECT item_id, tab, region, currency, model, slug, title, price, shipping, "
         "unit_amount, unit_label, subcat, condition, badges_json, is_trap, ai_note, "
-        "affiliate_url, query, has_psu, has_ecc, stick_gb, shipping_known "
+        "affiliate_url, query, has_psu, has_ecc, stick_gb, shipping_known, "
+        "last_seen, last_confirmed_live_at "
     )
 
     rows = []
@@ -434,25 +593,32 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
         primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
         b_rows = conn.execute(
             cols
-            + "FROM listings WHERE audited = 1 AND is_trap = 0 AND query = ? AND region = ? AND last_seen >= ? "
+            + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
             + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
             (query, region, primary_cutoff),
         ).fetchall()
         if len(b_rows) < 2:
             b_rows = conn.execute(
                 cols
-                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND query = ? AND region = ? AND last_seen >= ? "
+                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
                 + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
                 (query, region, cutoff_24h),
             ).fetchall()
         if not b_rows:
             b_rows = conn.execute(
                 cols
-                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND query = ? AND region = ? AND last_seen >= ? "
+                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
                 + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
                 (query, region, cutoff_7d),
             ).fetchall()
-        rows.extend(b_rows)
+        base_clones: dict[tuple[float, float, float], int] = {}
+        for br in b_rows:
+            if br[1] == "ram" and br[11] == "ddr4_rdimm":
+                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
+                if base_clones.get(ck, 0) >= 2:
+                    continue
+                base_clones[ck] = base_clones.get(ck, 0) + 1
+            rows.append(br)
 
     seen_ids: set[str] = {r[0] for r in rows}
     ram_slices = (
@@ -469,16 +635,25 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
         for slice_cond in ram_slices:
             bonus_rows = conn.execute(
                 cols
-                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND tab = 'ram' AND subcat = 'ddr4_rdimm' "
+                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND tab = 'ram' AND subcat = 'ddr4_rdimm' "
                 + "AND shipped_total IS NOT NULL AND unit_amount IS NOT NULL AND unit_amount > 0 "
                 + f"AND region = ? AND last_seen >= ? AND ({slice_cond}) "
-                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 5",
+                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 15",
                 (region, primary_cutoff),
             ).fetchall()
+            clone_counts: dict[tuple[float, float, float], int] = {}
+            added = 0
             for br in bonus_rows:
+                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
+                if clone_counts.get(ck, 0) >= 2:
+                    continue
+                clone_counts[ck] = clone_counts.get(ck, 0) + 1
                 if br[0] not in seen_ids:
                     seen_ids.add(br[0])
                     rows.append(br)
+                added += 1
+                if added >= 5:
+                    break
 
     for tr in conn.execute(
         cols + "FROM listings WHERE audited = 1 AND is_trap = 1 ORDER BY last_seen DESC LIMIT 15"
@@ -492,11 +667,17 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
     for r in rows:
         (
             item_id, tab, region, cur, model, slug, title, price, ship,
-            u_amt, u_lbl, subcat, cond, b_json, is_trap, note, aff_url, query, psu, ecc, stick_gb, ship_known
+            u_amt, u_lbl, subcat, cond, b_json, is_trap, note, aff_url, query, psu, ecc, stick_gb, ship_known,
+            last_seen, last_confirmed_live_at,
         ) = r
         amt_safe = max(float(u_amt or 1.0), 0.01)
         unit_med, sample_n = medians.get((slug, region), ((float(price) + float(ship)) / amt_safe, 0))
         spec_info = SLUG_SPECS.get(slug, {})
+        badges = json.loads(b_json or "[]")
+        if any("Non-ECC" in b for b in badges):
+            badges = [b for b in badges if b != "ECC UDIMM"]
+        dt_candidates = [d for d in (_parse_iso_utc(last_seen), _parse_iso_utc(last_confirmed_live_at)) if d is not None]
+        seen_ts = int(max(dt_candidates).timestamp()) if dt_candidates else None
         out.append({
             "id": item_id,
             "tab": tab,
@@ -516,13 +697,14 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
             "bandwidth_gbs": int(spec_info.get("bandwidth_gbs", 0)),
             "subcat": subcat,
             "condition": cond,
-            "badges": json.loads(b_json or "[]"),
+            "badges": badges,
             "is_trap": bool(is_trap),
             "ai_note": note,
             "affiliate_url": aff_url,
             "query": query,
             "has_psu": bool(psu),
             "has_ecc": bool(ecc),
+            "seen_ts": seen_ts,
         })
     LISTINGS_JSON.write_text(json.dumps(out, indent=2), encoding="utf-8")
     return len(out)
@@ -540,7 +722,7 @@ def record_daily_snapshot() -> int:
 
     rows = conn.execute(
         "SELECT slug, region, currency, shipped_total, unit_amount "
-        "FROM listings WHERE audited = 1 AND is_trap = 0 AND last_seen >= ?",
+        "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND last_seen >= ?",
         (cutoff_24h,),
     ).fetchall()
 
@@ -685,9 +867,17 @@ def main() -> None:
         else:
             audited = deterministic_audit(medians)
 
+        hero_stats = {"checked": 0, "ended": 0, "updated": 0, "unknown": 0}
+        if not args.skip_ingest and ebay_id and ebay_sec:
+            hero_stats = verify_hero_listings(ebay_id, ebay_sec)
+
         snaps = record_daily_snapshot()
         exported = export_listings_json(medians)
-        print(f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): {new_items} new | {audited} audited | {snaps} snapshots | {exported} exported")
+        print(
+            f"Pipeline ({'llm' if args.use_llm else 'deterministic'}): "
+            f"{new_items} new | {audited} audited | hero={hero_stats['checked']}(ended={hero_stats['ended']},upd={hero_stats['updated']}) | "
+            f"{snaps} snapshots | {exported} exported"
+        )
 
         build_site_main()
         deploy_cf_pages(branch="main")
