@@ -49,9 +49,43 @@ STORAGE_ACCESSORY_PHRASE = re.compile(
     r"\b(adapter\s+rahmen|rahmen\s+caddy|caddy\s+tray|hdd\s+einschub|festplattenrahmen|wechselrahmen)\b",
     re.I,
 )
-STORAGE_CAP = re.compile(r"\b\d+(?:\.\d+)?\s*(?:TB|GB|MB)\b", re.I)
-STORAGE_CADDY = re.compile(r"\b(caddy|tray|rahmen|einschub)\b", re.I)
+STORAGE_TB_RE = re.compile(
+    r"(?:\b|(?<=[xX×]))(\d+(?:[.,]\d+)?)\s*-?\s*TB(?!(?:\s*/\s*s\b|\s*ps\b|[A-Za-z]))",
+    re.I,
+)
+STORAGE_GB_RE = re.compile(
+    r"(?:\b|(?<=[xX×]))(\d{3,4})(?![0-9])\s*-?\s*GB(?!(?:\s*/\s*s\b|\s*ps\b|[A-Za-z]))",
+    re.I,
+)
+STORAGE_NO_CAP_HARDWARE = re.compile(r"\b(backplane|bpn-|hdd\s+cage|drive\s+cage|expresscage)\b", re.I)
+STORAGE_CADDY = re.compile(r"\b(caddy|tray|rahmen|einschub|sled)\b", re.I)
 STORAGE_INCLUDED_PREFIX = re.compile(r"\b(?:with|w/|incl\.?|inkl\.?|mit)\s+(?:hdd\s+|ssd\s+|drive\s+)?$", re.I)
+
+
+def parse_storage_capacity_tb(title: str) -> float | None:
+    """Parse storage drive capacity in TB from a listing title, ignoring throughput rates."""
+    m_tb = STORAGE_TB_RE.search(title)
+    if m_tb:
+        return float(m_tb.group(1).replace(",", "."))
+    m_gb = STORAGE_GB_RE.search(title)
+    if m_gb:
+        return round(float(m_gb.group(1)) / 1000.0, 2)
+    return None
+
+
+def is_storage_accessory_trap(title: str, has_cap: bool) -> bool:
+    """Return True if a storage listing is a non-drive accessory, backplane, cage, or empty caddy."""
+    if STORAGE_UNCONDITIONAL_TRAP.search(title):
+        return True
+    m_acc = STORAGE_ACCESSORY_PHRASE.search(title)
+    if m_acc and not STORAGE_INCLUDED_PREFIX.search(title[:m_acc.start()]):
+        return True
+    if not has_cap and STORAGE_NO_CAP_HARDWARE.search(title):
+        return True
+    m_cad = STORAGE_CADDY.search(title)
+    if not has_cap and m_cad and not STORAGE_INCLUDED_PREFIX.search(title[:m_cad.start()]):
+        return True
+    return False
 
 RAM_SLASH_VARIANT = re.compile(
     r"(?<![xX×\d])\b(?:4|8|16|32|64|128|256)\s*/\s*(?:8|16|32|64|128|256|384|512|768)(?:\s*/\s*(?:16|32|64|128|256|384|512|768))*\s*GB\b",
@@ -376,21 +410,13 @@ def deterministic_audit(medians: dict[tuple[str, str], tuple[float, int]] | None
             if ram_res["cap_badge"]:
                 badges.append(ram_res["cap_badge"])
         elif tab == "storage":
-            m_acc = STORAGE_ACCESSORY_PHRASE.search(title)
-            m_cad = STORAGE_CADDY.search(title)
-            if (
-                STORAGE_UNCONDITIONAL_TRAP.search(title)
-                or (m_acc and not STORAGE_INCLUDED_PREFIX.search(title[:m_acc.start()]))
-                or (not STORAGE_CAP.search(title) and m_cad and not STORAGE_INCLUDED_PREFIX.search(title[:m_cad.start()]))
-            ):
+            parsed_tb = parse_storage_capacity_tb(title)
+            has_cap = parsed_tb is not None
+            if is_storage_accessory_trap(title, has_cap):
                 is_trap = 1
                 badges.insert(0, "TRAP: Drive Caddy/Accessory")
-            m_tb = re.search(r"\b(\d+(?:\.\d+)?)\s*TB\b", title, re.I)
-            m_gb = re.search(r"\b(\d{3,4})\s*GB\b", title, re.I)
-            if m_tb:
-                amt = float(m_tb.group(1))
-            elif m_gb:
-                amt = round(float(m_gb.group(1)) / 1000.0, 2)
+            if parsed_tb is not None:
+                amt = parsed_tb
             m_lot = re.search(
                 r"\b(?:lot\s+of|qty\.?|quantity|pack\s+of|set\s+of)\s*(\d{1,2})\b|\b(\d{1,2})\s*(?:x\b|pcs|pieces|drives)\b",
                 title,
