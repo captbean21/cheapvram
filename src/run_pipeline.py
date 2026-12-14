@@ -15,14 +15,18 @@ import re
 import sqlite3
 import statistics
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
 from build_site import main as build_site_main
-from config_targets import SLUG_SPECS, TARGETS
+from config_targets import MARKETPLACES, SLUG_SPECS, TARGETS
 from deploy_cf_pages import deploy as deploy_cf_pages, load_env
 from ebay_ingest import (
+    DAILY_API_QUOTA_LIMIT,
     DB_PATH,
     NODE_TRAP_REGEX,
     TRAP_REGEX,
@@ -39,6 +43,8 @@ ROOT = Path(__file__).resolve().parent.parent
 LISTINGS_JSON = Path(os.environ.get("CHEAPVRAM_LISTINGS_JSON", str(ROOT / "data" / "listings.json")))
 DEFAULT_ENV = Path(os.environ.get("CHEAPVRAM_ENV", "/etc/cheapvram/cheapvram.env"))
 LOCK_PATH = Path(os.environ.get("CHEAPVRAM_LOCK_PATH", "/run/lock/cheapvram.lock"))
+HEALTH_QUOTA_WARN_THRESHOLD = 4600
+HEALTH_COOLDOWN_HOURS = 6
 BASE_UNIT_BY_QUERY = {t["query"]: float(t["unit_amount"] or 1.0) for t in TARGETS}
 
 STORAGE_UNCONDITIONAL_TRAP = re.compile(
@@ -921,6 +927,222 @@ def ping_indexnow_daily() -> None:
         print(f"[WARN] IndexNow ping failed (non-fatal): {e}")
 
 
+def _safe_warn(msg: str) -> None:
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _sanitize_error_summary(exc: BaseException, context: str) -> str:
+    """Return a concise, secret-safe error description (no URLs, tokens, or raw response bodies)."""
+    exc_name = type(exc).__name__
+    if isinstance(exc, urllib.error.HTTPError):
+        reason = getattr(exc, "reason", "") or ""
+        return f"{context}: HTTP {exc.code} {reason}".strip()[:300]
+    if isinstance(exc, SystemExit):
+        return f"{context}: SystemExit({exc.code!r})"[:300]
+    raw = str(exc) or ""
+    cleaned = re.sub(r"https?://\S+", "<redacted-url>", raw)
+    cleaned = re.sub(r"(?i)\b(bearer|token|key|secret|password)\s*[:=]?\s*\S+", r"\1=<redacted>", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 220:
+        cleaned = cleaned[:220] + "..."
+    return f"{context}: {exc_name}" + (f" ({cleaned})" if cleaned else "")
+
+
+def _resolve_health_state_path(state_path: Path | None = None) -> Path:
+    if state_path is not None:
+        return state_path
+    override = os.environ.get("CHEAPVRAM_HEALTH_STATE_PATH", "").strip()
+    if override:
+        return Path(override)
+    return DB_PATH.parent / ".health_alert_state.json"
+
+
+def _with_discord_wait(webhook_url: str) -> str:
+    parts = urllib.parse.urlsplit(webhook_url)
+    if "discord.com" not in parts.netloc.lower() and "discordapp.com" not in parts.netloc.lower():
+        return webhook_url
+    q = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k == "wait" for k, _ in q):
+        q.append(("wait", "true"))
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(q), parts.fragment))
+
+
+def _default_health_sender(webhook_url: str, payload: dict, timeout: float = 5.0) -> bool:
+    target = _with_discord_wait(webhook_url)
+    req = urllib.request.Request(
+        target,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "CheapVRAM-Health/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return 200 <= resp.status < 300
+
+
+def _load_health_state(state_path: Path) -> dict[str, str]:
+    try:
+        if state_path.exists():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_health_state(state_path: Path, state: dict[str, str]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, indent=2, sort_keys=True))
+        os.replace(tmp_name, state_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def send_health_alert(
+    alert_key: str,
+    summary: str,
+    *,
+    webhook_url: str | None = None,
+    state_path: Path | None = None,
+    cooldown_hours: float = HEALTH_COOLDOWN_HOURS,
+    now_dt: dt.datetime | None = None,
+    sender=None,
+) -> bool:
+    """Send a failure-only webhook alert with persisted per-key cooldown. Strictly non-fatal."""
+    try:
+        url = (webhook_url if webhook_url is not None else os.environ.get("HEALTH_WEBHOOK_URL", "")).strip()
+        if not url:
+            return False
+        now = now_dt or dt.datetime.now(dt.timezone.utc)
+        spath = _resolve_health_state_path(state_path)
+        state = _load_health_state(spath)
+        last_iso = state.get(alert_key)
+        if last_iso:
+            last_dt = _parse_iso_utc(last_iso)
+            if last_dt is not None and (now - last_dt) < dt.timedelta(hours=cooldown_hours):
+                return False
+
+        msg = (
+            f"🚨 **CheapVRAM Health Alert (`{alert_key}`)**\n"
+            f"{summary.strip()[:1600]}\n"
+            f"*(UTC: `{now.strftime('%Y-%m-%dT%H:%M:%SZ')}` · {int(cooldown_hours)}h cooldown)*"
+        )[:1900]
+        send_fn = sender if sender is not None else _default_health_sender
+        ok = bool(send_fn(url, {"content": msg, "allowed_mentions": {"parse": []}}))
+        if ok:
+            state[alert_key] = now.isoformat()
+            try:
+                _save_health_state(spath, state)
+            except Exception as e:
+                _safe_warn(f"[WARN] Could not persist health alert state (non-fatal): {type(e).__name__}")
+        return ok
+    except Exception as e:
+        _safe_warn(f"[WARN] Health alert failed (non-fatal, key={alert_key}): {type(e).__name__}")
+        return False
+
+
+def check_post_export_health(
+    *,
+    skip_ingest: bool,
+    regions_filter: set[str] | None,
+    db_path: Path | None = None,
+    listings_json: Path | None = None,
+    webhook_url: str | None = None,
+    state_path: Path | None = None,
+    quota_threshold: int = HEALTH_QUOTA_WARN_THRESHOLD,
+    now_dt: dt.datetime | None = None,
+    sender=None,
+) -> list[str]:
+    """Check daily API quota and zero-clean-listing regions after export. Strictly non-fatal."""
+    fired: list[str] = []
+    if skip_ingest:
+        return fired
+
+    now = now_dt or dt.datetime.now(dt.timezone.utc)
+    dpath = db_path if db_path is not None else DB_PATH
+    has_db_rows = False
+
+    # 1) Daily API quota check (independent try/except)
+    try:
+        if dpath.exists():
+            conn = sqlite3.connect(dpath, timeout=30.0)
+            try:
+                day_utc = now.strftime("%Y-%m-%d")
+                row = conn.execute("SELECT calls FROM api_quota WHERE day_utc = ?", (day_utc,)).fetchone()
+                calls = int(row[0]) if row else 0
+                cnt_row = conn.execute("SELECT COUNT(*) FROM listings").fetchone()
+                has_db_rows = bool(cnt_row and cnt_row[0] > 0)
+            finally:
+                conn.close()
+            if calls >= quota_threshold:
+                if send_health_alert(
+                    "quota_high",
+                    f"Daily eBay API quota at `{calls}/{DAILY_API_QUOTA_LIMIT}` (>= `{quota_threshold}` threshold).",
+                    webhook_url=webhook_url,
+                    state_path=state_path,
+                    now_dt=now,
+                    sender=sender,
+                ):
+                    fired.append("quota_high")
+    except Exception as e:
+        _safe_warn(f"[WARN] Health quota check failed (non-fatal): {type(e).__name__}")
+
+    # 2) Unexpected 0 clean listings in active regions (independent try/except)
+    try:
+        lpath = listings_json if listings_json is not None else LISTINGS_JSON
+        if lpath.exists():
+            items = json.loads(lpath.read_text(encoding="utf-8"))
+            clean_items = [it for it in items if not it.get("is_trap")]
+            if not clean_items:
+                if has_db_rows:
+                    if send_health_alert(
+                        "zero_export_all",
+                        "Exported `0` clean listings across all regions despite populated database.",
+                        webhook_url=webhook_url,
+                        state_path=state_path,
+                        now_dt=now,
+                        sender=sender,
+                    ):
+                        fired.append("zero_export_all")
+            else:
+                counts: dict[str, int] = {}
+                for it in clean_items:
+                    reg = str(it.get("region") or "").upper()
+                    counts[reg] = counts.get(reg, 0) + 1
+                expected = [r for r, _, _ in MARKETPLACES]
+                if regions_filter:
+                    expected = [r for r in expected if r in regions_filter]
+                for reg in expected:
+                    if counts.get(reg, 0) == 0:
+                        key = f"zero_region:{reg}"
+                        if send_health_alert(
+                            key,
+                            f"Exported `0` clean listings for active region `{reg}` (total clean exported: `{len(clean_items)}`).",
+                            webhook_url=webhook_url,
+                            state_path=state_path,
+                            now_dt=now,
+                            sender=sender,
+                        ):
+                            fired.append(key)
+    except Exception as e:
+        _safe_warn(f"[WARN] Health export check failed (non-fatal): {type(e).__name__}")
+
+    return fired
+
+
 @contextmanager
 def pipeline_lock():
     """Acquire an exclusive lock shared between systemd timer runs and manual migrations."""
@@ -963,17 +1185,22 @@ def main() -> None:
 
     if args.dry_check:
         mode = "llm" if args.use_llm else "deterministic"
-        print(f"Dry-check OK | mode={mode} | env={env_path} | eBay keys={'SET' if (ebay_id and ebay_sec) else 'PENDING'} | CF Pages={'SET' if os.environ.get('CF_API_TOKEN') else 'MISSING'}")
+        health_status = "SET" if os.environ.get("HEALTH_WEBHOOK_URL", "").strip() else "OFF"
+        print(f"Dry-check OK | mode={mode} | env={env_path} | eBay keys={'SET' if (ebay_id and ebay_sec) else 'PENDING'} | CF Pages={'SET' if os.environ.get('CF_API_TOKEN') else 'MISSING'} | HealthAlert={health_status}")
         return
 
     with pipeline_lock():
         new_items = 0
+        reg_filter = {r.strip().upper() for r in args.regions.split(",") if r.strip()} if args.regions else None
         if not args.skip_ingest:
             if not ebay_id or not ebay_sec:
                 print("EBAY_CLIENT_ID / EBAY_CLIENT_SECRET not set yet — skipping live ingest (waiting for eBay Dev approval).")
                 sys.exit(0)
-            reg_filter = {r.strip().upper() for r in args.regions.split(",") if r.strip()} if args.regions else None
-            new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort, regions_filter=reg_filter)
+            try:
+                new_items = ingest_once(ebay_id, ebay_sec, campid, sort_mode=args.sort, regions_filter=reg_filter)
+            except Exception as e:
+                send_health_alert("ingest_fail", _sanitize_error_summary(e, "eBay ingest/OAuth failed"))
+                raise
 
         conn = sqlite3.connect(DB_PATH, timeout=30.0)
         init_db(conn)
@@ -997,8 +1224,16 @@ def main() -> None:
             f"{snaps} snapshots | {exported} exported"
         )
 
-        build_site_main()
-        deploy_cf_pages(branch="main")
+        check_post_export_health(skip_ingest=args.skip_ingest, regions_filter=reg_filter)
+
+        try:
+            build_site_main()
+            deploy_cf_pages(branch="main")
+        except (Exception, SystemExit) as e:
+            if isinstance(e, SystemExit) and e.code in (None, 0):
+                raise
+            send_health_alert("deploy_fail", _sanitize_error_summary(e, "Build/CF Pages deploy failed"))
+            raise
         ping_indexnow_daily()
 
 
