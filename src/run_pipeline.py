@@ -133,6 +133,14 @@ RAM_DDR3_GEN = re.compile(r"\b(?:DDR3L?|PC\s*3L?)(?:\b|[-/])", re.I)
 RAM_DDR4_EXPLICIT = re.compile(r"\bDDR4\b", re.I)
 RAM_PC4_GEN = re.compile(r"\bPC\s*4(?:\b|[-/])", re.I)
 RAM_DDR5_GEN = re.compile(r"\bDDR5\b", re.I)
+RAM_OPTANE_NEGATION = re.compile(
+    r"\b(?:non|not)[-\s\u2010-\u2015]+optane\b|\bcompatible\s+with\s+(?:intel\s+)?optane\b",
+    re.I,
+)
+RAM_OPTANE_PMEM = re.compile(
+    r"\b(?:optane|pmem|dcpmm|persistent\s+memory|nmb1xx\w*|nma1xx\w*|barlow\s+pass|apache\s+pass|crow\s+pass)\b",
+    re.I,
+)
 
 
 def is_wrong_ram_gen(title: str, slug: str = "") -> str | None:
@@ -169,6 +177,11 @@ def parse_ram_spec(title: str, subcat: str, base_unit: float, slug: str = "") ->
     if wrong_gen:
         is_trap = True
         trap_reasons.append(wrong_gen)
+
+    clean_for_optane = RAM_OPTANE_NEGATION.sub(" ", title)
+    if RAM_OPTANE_PMEM.search(clean_for_optane):
+        is_trap = True
+        trap_reasons.append("TRAP: Optane PMem (Not DRAM)")
 
     clean_for_type = re.sub(
         r"\b(?:not|non)[-\s\u2010-\u2015]+(?:lrdimm|rdimm|registered|pc[345]l?-\d{4,5}[a-z]?(?:-[rl][a-z0-9]*)?)\b",
@@ -709,41 +722,52 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
         "last_seen, last_confirmed_live_at "
     )
 
+    def _rdimm_clone_key(row: tuple) -> tuple[float, float | None, float]:
+        stick_val = None if row[20] is None else round(float(row[20]), 2)
+        shipped_val = round(float(row[7] or 0) + float(row[8] or 0), 2)
+        return (round(float(row[9] or 0), 2), stick_val, shipped_val)
+
     rows = []
-    rdimm_clones: dict[str, dict[tuple[float, float, float], int]] = {}
+    seen_ids: set[str] = set()
+    rdimm_clones: dict[str, dict[tuple[float, float | None, float], int]] = {}
     buckets = conn.execute("SELECT DISTINCT query, region FROM listings WHERE audited = 1").fetchall()
     for query, region in buckets:
         primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
-        b_rows = conn.execute(
-            cols
-            + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
-            + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
-            (query, region, primary_cutoff),
-        ).fetchall()
-        if len(b_rows) < 2:
-            b_rows = conn.execute(
-                cols
-                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
-                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
-                (query, region, cutoff_24h),
-            ).fetchall()
-        if not b_rows:
-            b_rows = conn.execute(
-                cols
-                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
-                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC LIMIT 8",
-                (query, region, cutoff_7d),
-            ).fetchall()
         reg_clones = rdimm_clones.setdefault(region, {})
-        for br in b_rows:
-            if br[1] == "ram" and br[11] == "ddr4_rdimm":
-                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
-                if reg_clones.get(ck, 0) >= 2:
+
+        def _fetch_bucket(cutoff_iso: str) -> tuple[list[tuple], dict[tuple[float, float | None, float], int]]:
+            picked: list[tuple] = []
+            local_clones: dict[tuple[float, float | None, float], int] = {}
+            cur = conn.execute(
+                cols
+                + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND query = ? AND region = ? AND last_seen >= ? "
+                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC",
+                (query, region, cutoff_iso),
+            )
+            for br in cur:
+                if br[0] in seen_ids:
                     continue
-                reg_clones[ck] = reg_clones.get(ck, 0) + 1
+                if br[1] == "ram" and br[11] == "ddr4_rdimm":
+                    ck = _rdimm_clone_key(br)
+                    if reg_clones.get(ck, 0) + local_clones.get(ck, 0) >= 2:
+                        continue
+                    local_clones[ck] = local_clones.get(ck, 0) + 1
+                picked.append(br)
+                if len(picked) >= 8:
+                    break
+            return picked, local_clones
+
+        b_rows, lc = _fetch_bucket(primary_cutoff)
+        if len(b_rows) < 2:
+            b_rows, lc = _fetch_bucket(cutoff_24h)
+        if not b_rows:
+            b_rows, lc = _fetch_bucket(cutoff_7d)
+        for ck, cnt in lc.items():
+            reg_clones[ck] = reg_clones.get(ck, 0) + cnt
+        for br in b_rows:
+            seen_ids.add(br[0])
             rows.append(br)
 
-    seen_ids: set[str] = {r[0] for r in rows}
     ram_slices = (
         "stick_gb = 32",
         "stick_gb >= 64",
@@ -755,21 +779,21 @@ def export_listings_json(medians: dict[tuple[str, str], tuple[float, int]]) -> i
     active_regions = [r[0] for r in conn.execute("SELECT DISTINCT region FROM listings WHERE audited = 1").fetchall()]
     for region in active_regions:
         primary_cutoff = cutoff_12h if region in ("UK", "DE") else cutoff_6h
+        reg_clones = rdimm_clones.setdefault(region, {})
         for slice_cond in ram_slices:
-            bonus_rows = conn.execute(
+            bonus_cur = conn.execute(
                 cols
                 + "FROM listings WHERE audited = 1 AND is_trap = 0 AND is_ended = 0 AND tab = 'ram' AND subcat = 'ddr4_rdimm' "
                 + "AND shipped_total IS NOT NULL AND unit_amount IS NOT NULL AND unit_amount > 0 "
                 + f"AND region = ? AND last_seen >= ? AND ({slice_cond}) "
-                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC LIMIT 15",
+                + "ORDER BY (shipped_total / MAX(unit_amount, 0.01)) ASC, shipped_total ASC, item_id ASC",
                 (region, primary_cutoff),
-            ).fetchall()
-            reg_clones = rdimm_clones.setdefault(region, {})
+            )
             added = 0
-            for br in bonus_rows:
+            for br in bonus_cur:
                 if br[0] in seen_ids:
                     continue
-                ck = (float(br[9] or 0), float(br[20] or 0), round(float(br[7] or 0) + float(br[8] or 0), 2))
+                ck = _rdimm_clone_key(br)
                 if reg_clones.get(ck, 0) >= 2:
                     continue
                 reg_clones[ck] = reg_clones.get(ck, 0) + 1

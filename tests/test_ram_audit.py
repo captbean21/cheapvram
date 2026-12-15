@@ -423,6 +423,123 @@ class TestRamSpecParser(unittest.TestCase):
                 ebay_ingest.DB_PATH = orig_ingest_db
                 run_pipeline.DB_PATH = orig_pipe_db
 
+    def test_optane_pmem_traps_and_clean_negations(self):
+        traps = [
+            "Intel Optane 128GB DDR4 PC4-25600AA-R 3200MHz ECC REG Memory RAM NMB1XXD128GPS",
+            "256GB Intel Optane PMem Barlow Pass NMB1XXD256G2S Persistent Memory",
+            "512GB Intel DCPMM Persistent Memory Module NMA1XXD512GQS",
+            "256GB Apache Pass Optane DDR4 Memory",
+        ]
+        for title in traps:
+            res = parse_ram_spec(title, "ddr4_rdimm", 256.0)
+            self.assertTrue(res["is_trap"], f"Expected Optane PMem trap for: {title}")
+            self.assertIn("TRAP: Optane PMem (Not DRAM)", res["trap_reasons"])
+
+        clean = [
+            "64GB DDR4 ECC RDIMM PC4-2400T Server Memory",
+            "64GB 2Rx4 DDR4-2666 ECC RDIMM compatible with Optane Xeon Scalable",
+            "32GB DDR4 non-Optane ECC RDIMM Micron",
+        ]
+        for title in clean:
+            res = parse_ram_spec(title, "ddr4_rdimm", 64.0)
+            self.assertFalse(res["is_trap"], f"Expected clean DRAM for: {title}")
+
+    def test_clone_starvation_regression_512gb_and_fallback_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_file = tmp_dir / "test.db"
+            out_json = tmp_dir / "listings.json"
+            orig_ingest_db = ebay_ingest.DB_PATH
+            orig_pipe_db = run_pipeline.DB_PATH
+            orig_out_json = run_pipeline.LISTINGS_JSON
+            try:
+                ebay_ingest.DB_PATH = db_file
+                run_pipeline.DB_PATH = db_file
+                run_pipeline.LISTINGS_JSON = out_json
+                conn = sqlite3.connect(db_file)
+                ebay_ingest.init_db(conn)
+                now_dt = dt.datetime.now(dt.timezone.utc)
+                now = now_dt.isoformat()
+                t_14h = (now_dt - dt.timedelta(hours=14)).isoformat()
+
+                rows = []
+                # 20 identical $3,948 768GB clones ($5.14/GB) in DDR4 ECC 768GB
+                for i in range(20):
+                    rows.append((
+                        f"v1|clone768_{i:02d}|0", "ram", "ddr4_rdimm", "US", "USD",
+                        "768GB DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory",
+                        f"768GB (12x64GB) PC4-17000P-L DDR4 LRDIMM Clone {i}",
+                        3948.0, 0.0, 3948.0, 768.0, "GB", "Used", f"https://example.com/c{i}",
+                        "DDR4 ECC 768GB", now, now, 1, 0, '["LRDIMM (Server Only!)"]',
+                        "", 0, 1, 64.0, 1, 10220 + (i % 3), 0, 0,
+                    ))
+                # 3 distinct 512GB kits ($7.03/GB - $7.42/GB) in DDR4 ECC RDIMM
+                for idx, price in enumerate((3600.0, 3750.0, 3799.99), start=1):
+                    rows.append((
+                        f"v1|kit512_{idx}|0", "ram", "ddr4_rdimm", "US", "USD",
+                        "DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory",
+                        f"512GB 8x64GB DDR4 ECC RDIMM Kit {idx}",
+                        price, 0.0, price, 512.0, "GB", "Used", f"https://example.com/k512_{idx}",
+                        "DDR4 ECC RDIMM", now, now, 1, 0, '["RDIMM (Server Only!)"]',
+                        "", 0, 1, 64.0, 1, 900 + idx, 0, 0,
+                    ))
+                # 1 distinct 960GB kit ($5.75/GB)
+                rows.append((
+                    "v1|kit960|0", "ram", "ddr4_rdimm", "US", "USD",
+                    "DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory",
+                    "960GB 30x32GB DDR4 ECC RDIMM",
+                    5519.99, 0.0, 5519.99, 960.0, "GB", "Used", "https://example.com/k960",
+                    "DDR4 ECC RDIMM", now, now, 1, 0, '["RDIMM (Server Only!)"]',
+                    "", 0, 1, 32.0, 1, 8630, 0, 0,
+                ))
+                # Fallback isolation: 1 fresh 6h clone + 2 older 14h clones of same key in a bucket needing 24h fallback
+                rows.append((
+                    "v1|fb6h|0", "ram", "ddr4_rdimm", "US", "USD",
+                    "256GB DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory",
+                    "256GB 8x32GB DDR4 ECC RDIMM Fresh",
+                    1200.0, 0.0, 1200.0, 256.0, "GB", "Used", "https://example.com/fb1",
+                    "DDR4 ECC 256GB", now, now, 1, 0, '["RDIMM (Server Only!)"]',
+                    "", 0, 1, 32.0, 1, 500, 0, 0,
+                ))
+                rows.append((
+                    "v1|fb14h|0", "ram", "ddr4_rdimm", "US", "USD",
+                    "256GB DDR4 ECC RDIMM", "ddr4-ecc-rdimm-server-memory",
+                    "256GB 8x32GB DDR4 ECC RDIMM Older",
+                    1200.0, 0.0, 1200.0, 256.0, "GB", "Used", "https://example.com/fb2",
+                    "DDR4 ECC 256GB", t_14h, t_14h, 1, 0, '["RDIMM (Server Only!)"]',
+                    "", 0, 1, 32.0, 1, 500, 0, 0,
+                ))
+
+                conn.executemany(
+                    """INSERT INTO listings (
+                        item_id, tab, subcat, region, currency, model, slug, title,
+                        price, shipping, shipped_total, unit_amount, unit_label, condition,
+                        affiliate_url, query, first_seen, last_seen, audited, is_trap,
+                        badges_json, ai_note, has_psu, has_ecc, stick_gb, shipping_known,
+                        seller_score, ingest_trap, is_variation
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    rows,
+                )
+                conn.commit()
+                conn.close()
+
+                export_listings_json({})
+                exported = json.loads(out_json.read_text(encoding="utf-8"))
+                ids = {r["id"] for r in exported}
+                clone_ids = [r["id"] for r in exported if r["id"].startswith("v1|clone768_")]
+                self.assertEqual(len(clone_ids), 2)
+                self.assertIn("v1|kit512_1|0", ids)
+                self.assertIn("v1|kit512_2|0", ids)
+                self.assertIn("v1|kit512_3|0", ids)
+                self.assertIn("v1|kit960|0", ids)
+                # Both 256GB clones exported (failed 6h attempt did not double-count against 24h fallback)
+                self.assertIn("v1|fb6h|0", ids)
+                self.assertIn("v1|fb14h|0", ids)
+            finally:
+                ebay_ingest.DB_PATH = orig_ingest_db
+                run_pipeline.DB_PATH = orig_pipe_db
+                run_pipeline.LISTINGS_JSON = orig_out_json
+
 
 if __name__ == "__main__":
     unittest.main()
