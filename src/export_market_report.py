@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = ROOT / "data" / "listings.json"
-SITE_URL = "https://cheapvram.pages.dev"
+SITE_URL = "https://cheapvram.com"
 
 
 def load_clean_items(path: Path) -> list[dict]:

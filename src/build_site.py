@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_FILE = Path(os.environ.get("CHEAPVRAM_LISTINGS_JSON", str(ROOT / "data" / "listings.json")))
 SEED_FILE = ROOT / "data" / "seed_listings.json"
 DIST = Path(os.environ.get("CHEAPVRAM_DIST_DIR", str(ROOT / "dist")))
-SITE_URL = os.environ.get("SITE_URL", "https://cheapvram.pages.dev").rstrip("/")
+SITE_URL = os.environ.get("SITE_URL", "https://cheapvram.com").rstrip("/")
 EPN_MKRIDS = {
     "US": "711-53200-19255-0",
     "AU": "705-53470-19255-0",

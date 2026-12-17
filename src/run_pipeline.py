@@ -929,9 +929,9 @@ def ping_indexnow_daily() -> None:
     if not urls:
         return
     payload = json.dumps({
-        "host": "cheapvram.pages.dev",
+        "host": "cheapvram.com",
         "key": key,
-        "keyLocation": f"https://cheapvram.pages.dev/{key}.txt",
+        "keyLocation": f"https://cheapvram.com/{key}.txt",
         "urlList": urls,
     }).encode("utf-8")
     req = urllib.request.Request(

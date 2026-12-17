@@ -2,7 +2,7 @@
 
 ![CheapVRAM](assets/og-card.png)
 
-**Live tracker:** [https://cheapvram.pages.dev](https://cheapvram.pages.dev)
+**Live tracker:** [https://cheapvram.com](https://cheapvram.com)
 
 Zero-bloat, `diskprices.com`-style static eBay hardware price tracker for **Local LLMs & Homelabs** across **US (`ebay.com`)**, **AU (`ebay.com.au`)**, and **UK (`ebay.co.uk`)** — built with pure stdlib Python and zero Node/JS build dependencies.
 
